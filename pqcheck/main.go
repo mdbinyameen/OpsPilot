@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rsa"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,12 +18,14 @@ import (
 	"time"
 )
 
-type Finding struct{ ID, Severity, Category, Message, Target, Fix, Source string }
-
-func (f Finding) MarshalJSON() ([]byte, error) {
-	return json.Marshal(struct {
-		ID, Severity, Category, Message, Target, Fix, Source string `json:"-"`
-	}{})
+type Finding struct {
+	ID       string `json:"id"`
+	Severity string `json:"severity"`
+	Category string `json:"category"`
+	Message  string `json:"message"`
+	Target   string `json:"target,omitempty"`
+	Fix      string `json:"fix,omitempty"`
+	Source   string `json:"source"`
 }
 
 type TLSInfo struct {
@@ -214,9 +218,66 @@ func markdown(r Report) string {
 	return b.String()
 }
 
+func pushReport(report Report, baseURL, assetID, apiKey string) error {
+	baseURL = strings.TrimRight(baseURL, "/")
+	post := func(path string, payload any) error {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		request, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			request.Header.Set("X-API-Key", apiKey)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return fmt.Errorf("OpsPilot returned %s", response.Status)
+		}
+		return nil
+	}
+	if assetID == "" {
+		assetID = "pqcheck:" + report.Target
+	}
+	if err := post("/security/assets", map[string]any{
+		"id":              assetID,
+		"name":            report.Target,
+		"kind":            report.Type,
+		"environment":     "CI",
+		"external_ref":    report.Target,
+		"internet_facing": report.Type == "url",
+	}); err != nil {
+		return err
+	}
+	if report.TLS != nil {
+		if err := post("/security/cryptography", map[string]any{
+			"name":       report.Target,
+			"kind":       "tls_endpoint",
+			"algorithm":  report.TLS.CertificateAlgorithm,
+			"key_size":   report.TLS.CertificateKeySize,
+			"endpoint":   report.Target,
+			"pqc_status": "inventory_needed",
+			"source":     "pqcheck",
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func main() {
 	format := "terminal"
 	outputPath := ""
+	pushURL := ""
+	pushAssetID := ""
+	pushAPIKey := ""
 	target := ""
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
@@ -231,8 +292,23 @@ func main() {
 			if i < len(args) {
 				outputPath = args[i]
 			}
+		case "--push":
+			i++
+			if i < len(args) {
+				pushURL = args[i]
+			}
+		case "--asset-id":
+			i++
+			if i < len(args) {
+				pushAssetID = args[i]
+			}
+		case "--api-key":
+			i++
+			if i < len(args) {
+				pushAPIKey = args[i]
+			}
 		case "-h", "--help":
-			fmt.Println("pqcheck - find classic-crypto, legacy-TLS, and supply-chain risk\n\nUsage:\n  pqcheck <directory|image|https-url> [--format terminal|json|markdown] [--output file]")
+			fmt.Println("pqcheck - find classic-crypto, legacy-TLS, and supply-chain risk\n\nUsage:\n  pqcheck <directory|image|https-url> [--format terminal|json|markdown] [--output file] [--push URL --asset-id ID]")
 			return
 		default:
 			if target == "" {
@@ -260,6 +336,12 @@ func main() {
 		os.Exit(1)
 	}
 	calculate(&report)
+	if pushURL != "" {
+		if err := pushReport(report, pushURL, pushAssetID, pushAPIKey); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	if format == "json" {
 		data, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(data))

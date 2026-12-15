@@ -15,6 +15,9 @@ and exports JSON or Markdown for CI and pull-request comments.
 
 ```bash
 go run ./pqcheck ./your-project --format markdown --output pqcheck-report.md
+
+# Push measured evidence into a running OpsPilot instance
+pqcheck ./your-project --push http://127.0.0.1:8000 --asset-id prod-api --format json
 ```
 
 Use this repository's `.github/workflows/pqcheck-demo.yml` as the PR-gate example.
@@ -141,6 +144,17 @@ opspilot list
 ```
 
 API documentation: http://127.0.0.1:8000/docs
+
+## Vulnerable sandbox
+
+A deliberately weak target is available in `examples/vulnerable-app`. It contains
+old Python dependencies and an RSA-1024 demo key generation step. Use it only in
+an isolated container for demonstration and scanner testing.
+
+```bash
+docker build -t opspilot-vulnerable-demo examples/vulnerable-app
+pqcheck opspilot-vulnerable-demo
+```
 
 ## Security and PQC readiness
 

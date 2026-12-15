@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,5 +75,47 @@ func TestMarkdownOutputContainsMeasuredScore(t *testing.T) {
 	output := markdown(report)
 	if !strings.Contains(output, "Grade: **B**") || !strings.Contains(output, "PQ-ECDSA") {
 		t.Fatalf("unexpected Markdown: %s", output)
+	}
+}
+
+func TestFindingJSONPreservesFields(t *testing.T) {
+	finding := Finding{ID: "PQ-ECDSA", Severity: "high", Category: "crypto", Message: "test", Source: "source-scan"}
+	data, err := json.Marshal(finding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["id"] != "PQ-ECDSA" || decoded["severity"] != "high" {
+		t.Fatalf("unexpected finding JSON: %s", data)
+	}
+}
+
+func TestPushReportPostsAssetAndCryptographicEvidence(t *testing.T) {
+	var requests []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		requests = append(requests, payload)
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusCreated)
+		fmt.Fprint(writer, `{}`)
+	}))
+	defer server.Close()
+
+	report := Report{
+		Target: "https://checkout.example.invalid",
+		Type:   "url",
+		TLS:    &TLSInfo{Host: "checkout.example.invalid", TLSVersion: "TLS 1.2", CertificateAlgorithm: "ECDSA"},
+	}
+	if err := pushReport(report, server.URL, "checkout-api", "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected asset and crypto posts, got %d", len(requests))
 	}
 }
