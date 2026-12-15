@@ -1,4 +1,7 @@
 name: PQCheck pull request gate
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   pull_request:
 permissions:
