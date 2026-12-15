@@ -1,8 +1,7 @@
 import json
 import sqlite3
 import subprocess
-import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from threading import RLock
@@ -100,7 +99,8 @@ class ContainmentStore:
             rows = connection.execute("SELECT payload FROM containment").fetchall()
         records = [ContainmentRecord.model_validate_json(row[0]) for row in rows]
         return [
-            record for record in records
+            record
+            for record in records
             if record.status == ContainmentStatus.EXECUTED
             and record.rollback_due_at is not None
             and record.rollback_due_at <= now
@@ -136,11 +136,17 @@ class KubernetesContainmentAdapter:
         namespace, deployment = parts
         validate_guardrails(record.target_identifier)
 
-        result = self.run([
-            "get", "deployment", deployment,
-            "-n", namespace,
-            "-o", "jsonpath={.spec.replicas}",
-        ])
+        result = self.run(
+            [
+                "get",
+                "deployment",
+                deployment,
+                "-n",
+                namespace,
+                "-o",
+                "jsonpath={.spec.replicas}",
+            ]
+        )
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or "Could not read deployment replicas")
         try:
@@ -149,7 +155,14 @@ class KubernetesContainmentAdapter:
             raise RuntimeError("Could not determine previous replica count") from exc
 
         execute = ["scale", "deployment", deployment, "-n", namespace, "--replicas=0"]
-        rollback = ["scale", "deployment", deployment, "-n", namespace, f"--replicas={previous_replicas}"]
+        rollback = [
+            "scale",
+            "deployment",
+            deployment,
+            "-n",
+            namespace,
+            f"--replicas={previous_replicas}",
+        ]
         return execute, rollback, f"previous_replicas={previous_replicas}"
 
     def quarantine_namespace(self, record: ContainmentRecord) -> tuple[list[str], list[str], str]:
@@ -159,17 +172,19 @@ class KubernetesContainmentAdapter:
         validate_guardrails(namespace)
 
         policy_name = f"opspilot-quarantine-{record.id}"
-        manifest = json.dumps({
-            "apiVersion": "networking.k8s.io/v1",
-            "kind": "NetworkPolicy",
-            "metadata": {"name": policy_name, "namespace": namespace},
-            "spec": {
-                "podSelector": {},
-                "policyTypes": ["Ingress", "Egress"],
-                "ingress": [],
-                "egress": [],
-            },
-        })
+        manifest = json.dumps(
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"name": policy_name, "namespace": namespace},
+                "spec": {
+                    "podSelector": {},
+                    "policyTypes": ["Ingress", "Egress"],
+                    "ingress": [],
+                    "egress": [],
+                },
+            }
+        )
         execute_args = ["apply", "-f", "-"]
         rollback_args = ["delete", "networkpolicy", policy_name, "-n", namespace]
         return execute_args, rollback_args, manifest

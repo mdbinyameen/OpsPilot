@@ -8,17 +8,27 @@ from opspilot.security import SecurityStore
 def test_security_summary_prioritizes_known_exploited_internet_facing_asset(tmp_path):
     store = SecurityStore(str(tmp_path / "security.db"))
     store.save_asset({"id": "asset-1", "name": "checkout", "internet_facing": True})
-    store.save_vulnerability({
-        "id": "vuln-1", "cve_id": "CVE-2026-0001", "severity": "critical",
-        "known_exploited": True, "affected_assets": ["asset-1"]
-    })
-    store.save_vulnerability({
-        "id": "vuln-2", "cve_id": "CVE-2026-0002", "severity": "low",
-        "known_exploited": False, "affected_assets": []
-    })
-    store.save_crypto_asset({
-        "id": "crypto-1", "name": "api certificate", "pqc_status": "migration_planned"
-    })
+    store.save_vulnerability(
+        {
+            "id": "vuln-1",
+            "cve_id": "CVE-2026-0001",
+            "severity": "critical",
+            "known_exploited": True,
+            "affected_assets": ["asset-1"],
+        }
+    )
+    store.save_vulnerability(
+        {
+            "id": "vuln-2",
+            "cve_id": "CVE-2026-0002",
+            "severity": "low",
+            "known_exploited": False,
+            "affected_assets": [],
+        }
+    )
+    store.save_crypto_asset(
+        {"id": "crypto-1", "name": "api certificate", "pqc_status": "migration_planned"}
+    )
 
     summary = store.summary()
     assert summary["asset_count"] == 1
@@ -34,15 +44,20 @@ def test_security_api_persists_asset_finding_and_summary(tmp_path):
     api.security_store = SecurityStore(api.store.database)
 
     client = TestClient(api.app)
-    asset = client.post("/security/assets", json={
-        "name": "api", "kind": "service", "internet_facing": True
-    })
+    asset = client.post(
+        "/security/assets", json={"name": "api", "kind": "service", "internet_facing": True}
+    )
     assert asset.status_code == 201
 
-    finding = client.post("/security/vulnerabilities", json={
-        "cve_id": "CVE-2026-1234", "severity": "critical",
-        "known_exploited": True, "affected_assets": [asset.json()["id"]]
-    })
+    finding = client.post(
+        "/security/vulnerabilities",
+        json={
+            "cve_id": "CVE-2026-1234",
+            "severity": "critical",
+            "known_exploited": True,
+            "affected_assets": [asset.json()["id"]],
+        },
+    )
     assert finding.status_code == 201
 
     summary = client.get("/security/summary")

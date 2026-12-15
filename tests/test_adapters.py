@@ -23,14 +23,20 @@ def test_adapter_queries_a_real_local_http_service(monkeypatch, tmp_path):
     thread.start()
 
     config_path = tmp_path / "adapters.json"
-    config_path.write_text(json.dumps({"adapters": {
-        "local": {
-            "kind": "http",
-            "base_url": f"http://127.0.0.1:{server.server_port}",
-            "path": "api/query",
-            "params": {"query": "{query}"},
-        }
-    }}))
+    config_path.write_text(
+        json.dumps(
+            {
+                "adapters": {
+                    "local": {
+                        "kind": "http",
+                        "base_url": f"http://127.0.0.1:{server.server_port}",
+                        "path": "api/query",
+                        "params": {"query": "{query}"},
+                    }
+                }
+            }
+        )
+    )
     monkeypatch.setenv("OPSPILOT_ADAPTERS", str(config_path))
 
     try:
