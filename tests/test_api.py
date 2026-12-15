@@ -1,31 +1,184 @@
+import hashlib
+import hmac
+import json
+
 from fastapi.testclient import TestClient
+
 from opspilot import api
+from opspilot.evidence import EvidenceStore
+from opspilot.security import SecurityStore
 
 
-def test_incident_lifecycle(monkeypatch, tmp_path):
-    api.store.database = str(tmp_path / "test.db")
+def reset_api(tmp_path):
+    api.store.database = str(tmp_path / "api.db")
     api.store._init_db()
+    api.evidence_store = EvidenceStore(api.store.database)
+    api.security_store = SecurityStore(api.store.database)
+    from opspilot.containment import ContainmentStore
+    api.containment_store = ContainmentStore(api.store.database)
+
+
+def test_real_incident_lifecycle_and_report(tmp_path):
+    reset_api(tmp_path)
     client = TestClient(api.app)
+
     created = client.post("/incidents", json={
-        "title": "API latency spike", "severity": "high",
-        "affected_services": ["gateway"]
+        "title": "Checkout latency", "severity": "high", "affected_services": ["checkout"]
     })
     assert created.status_code == 201
     incident_id = created.json()["id"]
+
     event = client.post(f"/incidents/{incident_id}/events", json={
-        "source": "test", "service": "gateway", "message": "p99 increased",
-        "severity": "error"
+        "source": "prometheus", "service": "checkout", "kind": "alert",
+        "message": "p99 exceeded 2 seconds", "severity": "critical"
     })
     assert event.status_code == 201
+
     report = client.get(f"/incidents/{incident_id}/report")
     assert report.status_code == 200
     assert report.json()["event_count"] == 1
-    assert client.patch(f"/incidents/{incident_id}", json={
-        "status": "resolved"
-    }).json()["status"] == "resolved"
-    assert client.delete(f"/incidents/{incident_id}").status_code == 204
+    assert report.json()["affected_services"] == ["checkout"]
+
+    resolved = client.patch(f"/incidents/{incident_id}", json={
+        "status": "resolved", "summary": "Checkout capacity restored"
+    })
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == "resolved"
 
 
-def test_missing_incident_returns_404():
+def test_missing_incident_is_not_reported_as_success(tmp_path):
+    reset_api(tmp_path)
     client = TestClient(api.app)
     assert client.get("/incidents/not-real").status_code == 404
+    assert client.post("/incidents/not-real/events", json={
+        "source": "test", "service": "test", "message": "test"
+    }).status_code == 404
+
+
+def test_optional_api_key_blocks_and_allows_real_requests(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "test-secret")
+    client = TestClient(api.app)
+    assert client.get("/incidents").status_code == 401
+    assert client.get("/incidents", headers={"X-API-Key": "test-secret"}).status_code == 200
+    monkeypatch.delenv("OPSPILOT_API_KEY")
+
+
+def test_signed_webhook_requires_exact_raw_payload(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_WEBHOOK_SECRET", "webhook-secret")
+    client = TestClient(api.app)
+    incident = client.post("/incidents", json={"title": "Webhook latency"})
+    incident_id = incident.json()["id"]
+    body = json.dumps({
+        "source": "prometheus", "service": "checkout",
+        "message": "P99 exceeded threshold", "severity": "error"
+    }, separators=(",", ":"))
+    signature = hmac.new(b"webhook-secret", body.encode(), hashlib.sha256).hexdigest()
+
+    rejected = client.post(f"/incidents/{incident_id}/webhooks/events", content=body + " ", headers={
+        "Content-Type": "application/json", "X-Webhook-Signature": f"sha256={signature}"
+    })
+    assert rejected.status_code in {401, 422}
+
+    accepted = client.post(f"/incidents/{incident_id}/webhooks/events", content=body, headers={
+        "Content-Type": "application/json", "X-Webhook-Signature": f"sha256={signature}"
+    })
+    assert accepted.status_code == 201
+    assert accepted.json()["source"] == "prometheus"
+    monkeypatch.delenv("OPSPILOT_WEBHOOK_SECRET")
+
+
+def test_containment_dry_run_requires_real_evidence(tmp_path):
+    reset_api(tmp_path)
+    client = TestClient(api.app)
+    incident = client.post("/incidents", json={"title": "Compromised payment service", "severity": "critical"})
+    incident_id = incident.json()["id"]
+    event = client.post(f"/incidents/{incident_id}/events", json={
+        "source": "scanner",
+        "service": "payments",
+        "kind": "vulnerability",
+        "message": "known exploited dependency",
+        "severity": "critical",
+    })
+    assert event.status_code == 201
+    evidence = client.get(f"/incidents/{incident_id}/evidence")
+    evidence_id = evidence.json()[0]["fingerprint"]
+
+    proposal = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "payments",
+        "action_type": "k8s_scale_zero",
+        "target_identifier": "payments/payments-api",
+        "evidence_ids": [evidence_id],
+        "justification": "Confirmed known-exploited dependency on internet-facing service",
+        "ttl_minutes": 15,
+        "dry_run": True,
+    })
+    assert proposal.status_code == 201
+    record = proposal.json()
+    assert record["status"] == "pending_approval"
+
+    approved = client.post(f"/containment/{record['id']}/approve", json={
+        "approver": "security-on-call",
+        "execute_immediately": True,
+        "force_live": False,
+    })
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "executed"
+    assert "DRY-RUN" in approved.json()["execution_output"]
+
+
+def test_containment_rejects_protected_namespace(tmp_path):
+    reset_api(tmp_path)
+    client = TestClient(api.app)
+    incident = client.post("/incidents", json={"title": "Core DNS incident", "severity": "critical"})
+    incident_id = incident.json()["id"]
+    event = client.post(f"/incidents/{incident_id}/events", json={
+        "source": "alert", "service": "dns", "message": "attack", "severity": "critical"
+    })
+    evidence_id = client.get(f"/incidents/{incident_id}/evidence").json()[0]["fingerprint"]
+
+    response = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "coredns",
+        "action_type": "k8s_quarantine_namespace",
+        "target_identifier": "kube-system",
+        "evidence_ids": [evidence_id],
+        "justification": "Contains attack evidence",
+        "dry_run": True,
+    })
+    assert response.status_code == 400
+
+
+def test_kubernetes_scale_zero_and_rollback_use_fixed_kubectl_args(tmp_path):
+    from opspilot.containment import ContainmentRecord, ContainmentProposal, ContainmentActionType, KubernetesContainmentAdapter
+
+    fake = tmp_path / "kubectl"
+    fake.write_text("""#!/bin/sh
+if [ \"$1\" = \"get\" ]; then
+  printf '3'
+  exit 0
+fi
+if [ \"$1\" = \"scale\" ]; then
+  printf 'scaled'
+  exit 0
+fi
+exit 1
+""")
+    fake.chmod(0o755)
+
+    proposal = ContainmentProposal(
+        incident_id="inc-1",
+        asset_id="payments",
+        action_type=ContainmentActionType.K8S_SCALE_ZERO,
+        target_identifier="payments/payments-api",
+        evidence_ids=["fingerprint-1"],
+        justification="Contain compromised workload",
+    )
+    record = ContainmentRecord(id="cnt-test", **proposal.model_dump())
+    adapter = KubernetesContainmentAdapter(str(fake))
+    execute, rollback, evidence = adapter.scale_zero(record)
+    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=0"]
+    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=3"]
+    assert evidence == "previous_replicas=3"

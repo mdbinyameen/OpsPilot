@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "opspilot": {
+      "command": "opspilot-mcp",
+      "args": [],
+      "env": { "OPSPILOT_URL": "http://127.0.0.1:8000" }
+    }
+  }
+}
