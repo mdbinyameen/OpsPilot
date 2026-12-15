@@ -1,0 +1,320 @@
+{
+  "adapters": {
+    "grafana": {
+      "kind": "grafana",
+      "description": "Grafana datasource or API",
+      "base_url": "${GRAFANA_URL}",
+      "auth": {
+        "kind": "bearer",
+        "token": "${GRAFANA_TOKEN}"
+      },
+      "path": "api/search",
+      "params": {
+        "query": "{query}"
+      }
+    },
+    "prometheus": {
+      "kind": "prometheus",
+      "description": "Prometheus HTTP API",
+      "base_url": "${PROMETHEUS_URL}",
+      "path": "api/v1/query",
+      "params": {
+        "query": "{query}"
+      }
+    },
+    "elasticsearch": {
+      "kind": "elasticsearch",
+      "description": "Elasticsearch search API",
+      "base_url": "${ELASTICSEARCH_URL}",
+      "auth": {
+        "kind": "header",
+        "header": "Authorization",
+        "value": "ApiKey ${ELASTICSEARCH_API_KEY}"
+      },
+      "path": "_search",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    },
+    "generic": {
+      "kind": "http",
+      "description": "Generic organization HTTP endpoint",
+      "base_url": "${OPSPILOT_TOOL_URL}",
+      "headers": {
+        "Authorization": "Bearer ${OPSPILOT_TOOL_TOKEN}"
+      }
+    },
+    "servicenow_incidents": {
+      "kind": "servicenow",
+      "description": "ServiceNow incident table",
+      "base_url": "${SERVICENOW_URL}",
+      "auth": {
+        "kind": "basic",
+        "username": "${SERVICENOW_USERNAME}",
+        "password": "${SERVICENOW_PASSWORD}"
+      },
+      "path": "api/now/table/incident",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "params": {
+        "sysparm_query": "{query}",
+        "sysparm_limit": "20",
+        "sysparm_display_value": "true",
+        "sysparm_exclude_reference_link": "true"
+      }
+    },
+    "servicenow_changes": {
+      "kind": "servicenow",
+      "description": "ServiceNow change requests",
+      "base_url": "${SERVICENOW_URL}",
+      "auth": {
+        "kind": "basic",
+        "username": "${SERVICENOW_USERNAME}",
+        "password": "${SERVICENOW_PASSWORD}"
+      },
+      "path": "api/now/table/change_request",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "params": {
+        "sysparm_query": "{query}",
+        "sysparm_limit": "20",
+        "sysparm_display_value": "true",
+        "sysparm_exclude_reference_link": "true"
+      }
+    },
+    "jira": {
+      "kind": "jira",
+      "description": "Jira issues and change evidence",
+      "base_url": "${JIRA_URL}",
+      "auth": {
+        "kind": "basic",
+        "username": "${JIRA_USERNAME}",
+        "password": "${JIRA_API_TOKEN}"
+      },
+      "path": "rest/api/3/search/jql",
+      "method": "GET",
+      "headers": {
+        "Accept": "application/json"
+      },
+      "params": {
+        "jql": "{query}",
+        "maxResults": "20"
+      }
+    },
+    "pagerduty": {
+      "kind": "pagerduty",
+      "description": "PagerDuty incidents",
+      "base_url": "${PAGERDUTY_URL}",
+      "auth": {
+        "kind": "header",
+        "header": "Authorization",
+        "value": "Token token=${PAGERDUTY_API_TOKEN}"
+      },
+      "path": "incidents",
+      "params": {
+        "query": "{query}",
+        "limit": "20"
+      }
+    },
+    "datadog": {
+      "kind": "datadog",
+      "description": "Datadog events",
+      "base_url": "${DATADOG_URL}",
+      "headers": {
+        "DD-API-KEY": "${DATADOG_API_KEY}",
+        "DD-APPLICATION-KEY": "${DATADOG_APP_KEY}"
+      },
+      "path": "api/v1/events",
+      "params": {
+        "start": "{query}",
+        "limit": "20"
+      }
+    },
+    "splunk": {
+      "kind": "splunk",
+      "description": "Splunk search jobs",
+      "base_url": "${SPLUNK_URL}",
+      "auth": {
+        "kind": "bearer",
+        "token": "${SPLUNK_TOKEN}"
+      },
+      "path": "services/search/jobs/export",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      "params": {
+        "search": "search {query}",
+        "output_mode": "json"
+      }
+    },
+    "kubernetes": {
+      "kind": "kubernetes",
+      "description": "Read Kubernetes resources with kubectl",
+      "command": [
+        "kubectl"
+      ],
+      "args": [
+        "get",
+        "{query}",
+        "-A",
+        "-o",
+        "json"
+      ],
+      "timeout": 30
+    },
+    "docker": {
+      "kind": "docker",
+      "description": "Read Docker containers or images",
+      "command": [
+        "docker"
+      ],
+      "args": [
+        "{query}",
+        "--format",
+        "json"
+      ],
+      "timeout": 30
+    },
+    "terraform": {
+      "kind": "terraform",
+      "description": "Read Terraform state as JSON",
+      "command": [
+        "terraform"
+      ],
+      "args": [
+        "show",
+        "-json"
+      ],
+      "timeout": 30
+    },
+    "aws": {
+      "kind": "aws",
+      "description": "AWS CloudWatch read-only evidence",
+      "command": [
+        "aws"
+      ],
+      "args": [
+        "cloudwatch",
+        "describe-alarms",
+        "--alarm-name-prefix",
+        "{query}",
+        "--output",
+        "json"
+      ],
+      "timeout": 30
+    },
+    "azure": {
+      "kind": "azure",
+      "description": "Azure Monitor activity log read-only evidence",
+      "command": [
+        "az"
+      ],
+      "args": [
+        "monitor",
+        "activity-log",
+        "list",
+        "--query",
+        "{query}",
+        "--output",
+        "json"
+      ],
+      "timeout": 30
+    },
+    "gcp": {
+      "kind": "gcp",
+      "description": "Google Cloud logging read-only evidence",
+      "command": [
+        "gcloud"
+      ],
+      "args": [
+        "logging",
+        "read",
+        "{query}",
+        "--format",
+        "json"
+      ],
+      "timeout": 30
+    },
+    "dependency_track": {
+      "kind": "dependency-track",
+      "description": "Dependency-Track SBOM and component risk aggregation",
+      "base_url": "${DEPENDENCY_TRACK_URL}",
+      "auth": {
+        "kind": "header",
+        "header": "X-Api-Key",
+        "value": "${DEPENDENCY_TRACK_API_KEY}"
+      },
+      "path": "api/v1/finding/project",
+      "params": {
+        "excludeInactive": "false"
+      }
+    },
+    "osv": {
+      "kind": "osv",
+      "description": "Google OSV vulnerability evidence",
+      "base_url": "${OSV_URL:-https://api.osv.dev}",
+      "method": "POST",
+      "path": "v1/query",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    },
+    "testssl": {
+      "kind": "testssl",
+      "description": "Live TLS and post-quantum key-exchange inventory",
+      "command": [
+        "testssl.sh"
+      ],
+      "args": [
+        "--jsonfile",
+        "-",
+        "{query}"
+      ],
+      "timeout": 180
+    },
+    "syft": {
+      "kind": "syft",
+      "description": "Container and filesystem SBOM generation",
+      "command": [
+        "syft"
+      ],
+      "args": [
+        "{query}",
+        "-o",
+        "json"
+      ],
+      "timeout": 180
+    },
+    "grype": {
+      "kind": "grype",
+      "description": "SBOM, container, or filesystem CVE scanning",
+      "command": [
+        "grype"
+      ],
+      "args": [
+        "{query}",
+        "-o",
+        "json"
+      ],
+      "timeout": 180
+    },
+    "trivy": {
+      "kind": "trivy",
+      "description": "SBOM, CVE, secret, and misconfiguration scanning",
+      "command": [
+        "trivy"
+      ],
+      "args": [
+        "image",
+        "--format",
+        "json",
+        "{query}"
+      ],
+      "timeout": 180
+    }
+  }
+}

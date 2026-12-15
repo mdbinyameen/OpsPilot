@@ -1,0 +1,20 @@
+name: "PQCheck"
+description: "Quantum-readiness and supply-chain evidence check"
+inputs:
+  target:
+    description: "Directory, container image, or HTTPS URL"
+    required: false
+    default: "."
+  format:
+    description: "terminal, json, or markdown"
+    required: false
+    default: "markdown"
+runs:
+  using: "composite"
+  steps:
+    - name: Build PQCheck
+      shell: bash
+      run: cd "${{ github.action_path }}/pqcheck" && go build -o "${{ runner.temp }}/pqcheck" .
+    - name: Run PQCheck
+      shell: bash
+      run: "${{ runner.temp }}/pqcheck" "${{ inputs.target }}" --format "${{ inputs.format }}" --output pqcheck-report.${{ inputs.format == 'json' && 'json' || 'md' }}

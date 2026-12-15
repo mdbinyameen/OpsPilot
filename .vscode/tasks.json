@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "OpsPilot: run Python tests",
+      "type": "shell",
+      "command": ".venv/bin/python -m pytest",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "OpsPilot: build web",
+      "type": "shell",
+      "command": "cd web && npm install && npm run build",
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}
