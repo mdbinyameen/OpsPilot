@@ -51,12 +51,13 @@ jobs:
           output-file: grype-results.sarif
 
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: opspilot:test
-          format: sarif
-          output: trivy-results.sarif
-          severity: "UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL"
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD:/workspace" \
+            aquasec/trivy:0.69.2 \
+            image --format sarif --output /workspace/trivy-results.sarif \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL opspilot:test
 
       - name: Upload scanner evidence
         if: always()
