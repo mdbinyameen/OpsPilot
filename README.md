@@ -129,6 +129,7 @@ organization-wiring tools through MCP.
 - `add_claim`
 - `generate_report`
 - `get_audit_log`
+- `propose_containment_action` - propose a dry-run Kubernetes containment plan; it cannot approve or execute
 
 The canonical skills are in:
 
@@ -218,6 +219,11 @@ Claude-compatible and Codex-compatible project configuration is included in
 | GET | `/security/summary` | Prioritized security summary |
 | GET | `/incidents/{id}/report` | JSON report |
 | GET | `/incidents/{id}/report.md` | Markdown report |
+| POST | `/containment/propose` | Propose an evidence-linked Kubernetes containment action |
+| GET | `/containment/{id}` | Inspect containment status |
+| POST | `/containment/{id}/approve` | Human-approved dry-run or live execution |
+| POST | `/containment/{id}/rollback` | Roll back executed containment |
+| POST | `/containment/sweep-expired` | Automatically roll back TTL-expired executed containment |
 
 ## Docker
 
