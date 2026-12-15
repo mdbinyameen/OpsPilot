@@ -233,6 +233,10 @@ docker compose up --build
 
 The API is on port 8000 and persists SQLite data in a named volume.
 
+The `OPSPILOT_APPROVER_KEY` must differ from `OPSPILOT_API_KEY`. Containment
+approval, rollback, and automatic expiry require `X-Approver-Key` in addition
+to `X-API-Key`. The MCP proposal tool cannot approve or execute containment.
+
 ## Safety
 
 - Evidence collection is read-only by default.

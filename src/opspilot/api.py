@@ -304,7 +304,7 @@ def list_incidents(
     return store.list(status=status, severity=severity, limit=limit, offset=offset)
 
 
-@app.post("/incidents", response_model=Incident, status_code=201)
+@app.post("/incidents", response_model=Incident, status_code=201, dependencies=[Depends(require_api_key)])
 def create_incident(payload: IncidentCreate):
     return store.create(Incident(**payload.model_dump()))
 
@@ -328,12 +328,12 @@ def list_audit(incident_id: str):
     return evidence_store.audit_list(incident_id)
 
 
-@app.get("/incidents/{incident_id}", response_model=Incident)
+@app.get("/incidents/{incident_id}", response_model=Incident, dependencies=[Depends(require_api_key)])
 def get_incident(incident_id: str):
     return get_or_404(incident_id)
 
 
-@app.patch("/incidents/{incident_id}", response_model=Incident)
+@app.patch("/incidents/{incident_id}", response_model=Incident, dependencies=[Depends(require_api_key)])
 def update_incident(incident_id: str, payload: IncidentUpdate, approved: bool = True):
     if (
         payload.status is not None
@@ -355,7 +355,7 @@ def delete_incident(incident_id: str):
     store.delete(incident_id)
 
 
-@app.post("/incidents/{incident_id}/events", response_model=Event, status_code=201)
+@app.post("/incidents/{incident_id}/events", response_model=Event, status_code=201, dependencies=[Depends(require_api_key)])
 def add_event(incident_id: str, payload: EventCreate):
     incident = get_or_404(incident_id)
     event = Event(**payload.model_dump())
@@ -391,12 +391,12 @@ async def add_signed_webhook_event(
     return event
 
 
-@app.get("/incidents/{incident_id}/report")
+@app.get("/incidents/{incident_id}/report", dependencies=[Depends(require_api_key)])
 def investigation_report(incident_id: str):
     return build_investigation(get_or_404(incident_id))
 
 
-@app.get("/incidents/{incident_id}/report.md")
+@app.get("/incidents/{incident_id}/report.md", dependencies=[Depends(require_api_key)])
 def markdown_report(incident_id: str):
     from fastapi.responses import PlainTextResponse
 

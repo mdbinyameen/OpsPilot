@@ -37,14 +37,13 @@ def test_security_summary_prioritizes_known_exploited_internet_facing_asset(tmp_
     assert summary["prioritized_vulnerabilities"][0]["cve_id"] == "CVE-2026-0001"
 
 
-def test_security_api_persists_asset_finding_and_summary(tmp_path):
+def test_security_api_persists_asset_finding_and_summary(monkeypatch, tmp_path):
     api.store.database = str(tmp_path / "api.db")
     api.store._init_db()
     api.evidence_store = EvidenceStore(api.store.database)
     api.security_store = SecurityStore(api.store.database)
 
-    import os
-    os.environ["OPSPILOT_API_KEY"] = "test-secret"
+    monkeypatch.setenv("OPSPILOT_API_KEY", "test-secret")
     client = TestClient(api.app)
     asset = client.post(
         "/security/assets", json={"name": "api", "kind": "service", "internet_facing": True},

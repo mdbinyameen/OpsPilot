@@ -111,14 +111,10 @@ def test_signed_webhook_requires_exact_raw_payload(monkeypatch, tmp_path):
     monkeypatch.delenv("OPSPILOT_WEBHOOK_SECRET")
 
 
-def test_containment_dry_run_requires_real_evidence(tmp_path):
+def test_containment_dry_run_requires_real_evidence(monkeypatch, tmp_path):
     reset_api(tmp_path)
-    import os
-    os.environ["OPSPILOT_API_KEY"] = "agent-secret"
-    os.environ["OPSPILOT_APPROVER_KEY"] = "human-secret"
-    import os
-    os.environ["OPSPILOT_APPROVER_KEY"] = "human-secret"
-    os.environ["OPSPILOT_API_KEY"] = "agent-secret"
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
     client = TestClient(api.app)
     incident = client.post(
         "/incidents", json={"title": "Compromised payment service", "severity": "critical"}, headers={"X-API-Key": "agent-secret"}
@@ -171,11 +167,8 @@ def test_containment_dry_run_requires_real_evidence(tmp_path):
     assert "DRY-RUN" in approved.json()["execution_output"]
 
 
-def test_containment_rejects_protected_namespace(tmp_path):
+def test_containment_rejects_protected_namespace(monkeypatch, tmp_path):
     reset_api(tmp_path)
-    import os
-    os.environ["OPSPILOT_API_KEY"] = "agent-secret"
-    os.environ["OPSPILOT_APPROVER_KEY"] = "human-secret"
     client = TestClient(api.app)
     incident = client.post(
         "/incidents", json={"title": "Core DNS incident", "severity": "critical"},
@@ -287,8 +280,6 @@ def test_approver_key_is_required_and_must_differ(monkeypatch, tmp_path):
     }, headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"})
     assert approved.status_code == 200
 
-    monkeypatch.delenv("OPSPILOT_APPROVER_KEY")
-    monkeypatch.delenv("OPSPILOT_API_KEY")
 
 
 def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
@@ -296,12 +287,14 @@ def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
     monkeypatch.setenv("OPSPILOT_API_KEY", "same-secret")
     monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "same-secret")
     client = TestClient(api.app)
-    incident = client.post("/incidents", json={"title": "Test incident"})
+    incident = client.post(
+        "/incidents",
+        json={"title": "Test incident"},
+        headers={"X-API-Key": "same-secret"},
+    )
     assert incident.status_code == 201
     response = client.post("/containment/sweep-expired", headers={
         "X-API-Key": "same-secret",
         "X-Approver-Key": "same-secret",
     })
     assert response.status_code == 503
-    monkeypatch.delenv("OPSPILOT_APPROVER_KEY")
-    monkeypatch.delenv("OPSPILOT_API_KEY")

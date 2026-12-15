@@ -11,7 +11,11 @@ BASE_URL = os.getenv("OPSPILOT_URL", "http://127.0.0.1:8000")
 
 def request(method: str, path: str, **kwargs):
     try:
-        response = httpx.request(method, BASE_URL + path, timeout=10, **kwargs)
+        headers = dict(kwargs.pop("headers", {}) or {})
+        api_key = os.getenv("OPSPILOT_API_KEY")
+        if api_key:
+            headers["X-API-Key"] = api_key
+        response = httpx.request(method, BASE_URL + path, timeout=10, headers=headers, **kwargs)
         response.raise_for_status()
         return response.json() if response.content else None
     except httpx.HTTPError as exc:
@@ -62,7 +66,15 @@ def event(
 
 @app.command()
 def report(incident_id: str, output: Path = typer.Option(None, "--output", "-o")):
-    response = httpx.get(BASE_URL + f"/incidents/{incident_id}/report.md", timeout=10)
+    headers = {}
+    api_key = os.getenv("OPSPILOT_API_KEY")
+    if api_key:
+        headers["X-API-Key"] = api_key
+    response = httpx.get(
+        BASE_URL + f"/incidents/{incident_id}/report.md",
+        timeout=10,
+        headers=headers,
+    )
     response.raise_for_status()
     if output:
         output.write_text(response.text, encoding="utf-8")
