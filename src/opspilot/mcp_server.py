@@ -82,6 +82,21 @@ def add_crypto_asset(name: str, kind: str='certificate', algorithm: str='', key_
     return _request('POST', '/security/cryptography', json=payload)
 
 @mcp.tool()
+def propose_containment_action(incident_id: str, asset_id: str, action_type: str, target_identifier: str, evidence_ids: list[str], justification: str, ttl_minutes: int = 60) -> dict:
+    """Propose Kubernetes containment. This never executes or approves containment."""
+    return _request("POST", "/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": asset_id,
+        "action_type": action_type,
+        "target_identifier": target_identifier,
+        "evidence_ids": evidence_ids,
+        "justification": justification,
+        "ttl_minutes": ttl_minutes,
+        "dry_run": True,
+    })
+
+
+@mcp.tool()
 def create_incident(title: str, severity: str='medium', summary: str='') -> dict:
     return _request('POST', '/incidents', json={'title': title, 'severity': severity, 'summary': summary})
 

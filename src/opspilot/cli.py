@@ -64,3 +64,27 @@ def query_adapter(name: str, query: str='', params: str='{}'):
     from .adapters import query_adapter as run_query
     result = run_query(name=name, query=query, params=json_module.loads(params))
     typer.echo(json.dumps(result, indent=2))
+
+
+@app.command("contain-approve")
+def contain_approve(containment_id: str, approver: str, live: bool = typer.Option(False, "--live")):
+    """Human-approved Kubernetes containment execution."""
+    data = request("POST", f"/containment/{containment_id}/approve", json={
+        "approver": approver,
+        "execute_immediately": True,
+        "force_live": live,
+    })
+    typer.echo(json.dumps(data, indent=2))
+
+
+@app.command("contain-status")
+def contain_status(containment_id: str):
+    """Inspect a containment proposal."""
+    typer.echo(json.dumps(request("GET", f"/containment/{containment_id}"), indent=2))
+
+
+@app.command("contain-rollback")
+def contain_rollback(containment_id: str, operator: str):
+    """Roll back executed Kubernetes containment."""
+    data = request("POST", f"/containment/{containment_id}/rollback", params={"operator": operator})
+    typer.echo(json.dumps(data, indent=2))

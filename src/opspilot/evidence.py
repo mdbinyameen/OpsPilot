@@ -46,9 +46,13 @@ class EvidenceStore:
 
     def list_evidence(self, incident_id: str) -> list[dict]:
         with self._lock, self._connect() as connection:
-            rows = connection.execute('SELECT payload FROM evidence WHERE incident_id=? ORDER BY rowid', (incident_id,)).fetchall()
-        return [json.loads(row[0]) for row in rows]
-
+            rows = connection.execute('SELECT fingerprint, payload FROM evidence WHERE incident_id=? ORDER BY rowid', (incident_id,)).fetchall()
+        evidence = []
+        for fingerprint, payload in rows:
+            item = json.loads(payload)
+            item['fingerprint'] = fingerprint
+            evidence.append(item)
+        return evidence
     def audit(self, incident_id: str | None, action: str, actor: str, payload: dict) -> dict:
         record = {'incident_id': incident_id, 'action': action, 'actor': actor, 'payload': redact_text(json.dumps(payload, sort_keys=True)), 'occurred_at': datetime.now(timezone.utc).isoformat()}
         with self._lock, self._connect() as connection:
