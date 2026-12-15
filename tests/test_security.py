@@ -43,9 +43,12 @@ def test_security_api_persists_asset_finding_and_summary(tmp_path):
     api.evidence_store = EvidenceStore(api.store.database)
     api.security_store = SecurityStore(api.store.database)
 
+    import os
+    os.environ["OPSPILOT_API_KEY"] = "test-secret"
     client = TestClient(api.app)
     asset = client.post(
-        "/security/assets", json={"name": "api", "kind": "service", "internet_facing": True}
+        "/security/assets", json={"name": "api", "kind": "service", "internet_facing": True},
+        headers={"X-API-Key": "test-secret"},
     )
     assert asset.status_code == 201
 
@@ -57,10 +60,11 @@ def test_security_api_persists_asset_finding_and_summary(tmp_path):
             "known_exploited": True,
             "affected_assets": [asset.json()["id"]],
         },
+        headers={"X-API-Key": "test-secret"},
     )
     assert finding.status_code == 201
 
-    summary = client.get("/security/summary")
+    summary = client.get("/security/summary", headers={"X-API-Key": "test-secret"})
     assert summary.status_code == 200
     assert summary.json()["known_exploited_vulnerability_count"] == 1
     assert summary.json()["internet_facing_asset_count"] == 1

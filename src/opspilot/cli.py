@@ -105,6 +105,7 @@ def query_adapter(name: str, query: str = "", params: str = "{}"):
 @app.command("contain-approve")
 def contain_approve(containment_id: str, approver: str, live: bool = typer.Option(False, "--live")):
     """Human-approved Kubernetes containment execution."""
+    approver_key = typer.prompt("Approver key", hide_input=True)
     data = request(
         "POST",
         f"/containment/{containment_id}/approve",
@@ -113,6 +114,7 @@ def contain_approve(containment_id: str, approver: str, live: bool = typer.Optio
             "execute_immediately": True,
             "force_live": live,
         },
+        headers={"X-Approver-Key": approver_key},
     )
     typer.echo(json.dumps(data, indent=2))
 
@@ -126,5 +128,6 @@ def contain_status(containment_id: str):
 @app.command("contain-rollback")
 def contain_rollback(containment_id: str, operator: str):
     """Roll back executed Kubernetes containment."""
-    data = request("POST", f"/containment/{containment_id}/rollback", params={"operator": operator})
+    approver_key = typer.prompt("Approver key", hide_input=True)
+    data = request("POST", f"/containment/{containment_id}/rollback", params={"operator": operator}, headers={"X-Approver-Key": approver_key})
     typer.echo(json.dumps(data, indent=2))

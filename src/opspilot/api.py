@@ -53,6 +53,17 @@ app.add_middleware(
 )
 
 
+def require_approver_key(x_approver_key: str | None = Header(default=None)):
+    approver_key = os.getenv("OPSPILOT_APPROVER_KEY")
+    agent_key = os.getenv("OPSPILOT_API_KEY")
+    if not approver_key:
+        raise HTTPException(status_code=503, detail="Separate approver key is not configured")
+    if agent_key and approver_key == agent_key:
+        raise HTTPException(status_code=503, detail="Approver key must differ from agent API key")
+    if not hmac.compare_digest(x_approver_key or "", approver_key):
+        raise HTTPException(status_code=401, detail="Invalid approver key")
+
+
 def require_api_key(x_api_key: str | None = Header(default=None)):
     import hmac
 
@@ -105,23 +116,9 @@ def propose_containment(payload: ContainmentProposal):
                 )
             namespace, deployment = parts
             record.rollback_payload = {
-                "execute_args": [
-                    "scale",
-                    "deployment",
-                    deployment,
-                    "-n",
-                    namespace,
-                    "--replicas=0",
-                ],
-                "rollback_args": [
-                    "scale",
-                    "deployment",
-                    deployment,
-                    "-n",
-                    namespace,
-                    "--replicas=1",
-                ],
-                "evidence": "replica count is resolved only for live execution",
+                "execute_args": [],
+                "rollback_args": [],
+                "evidence": "dry run: no infrastructure command or rollback command was created",
             }
         else:
             try:
@@ -134,12 +131,20 @@ def propose_containment(payload: ContainmentProposal):
                 "evidence": evidence,
             }
     else:
-        execute, rollback, manifest = containment_adapter.quarantine_namespace(record)
-        record.rollback_payload = {
-            "execute_args": execute,
-            "execute_input": manifest,
-            "rollback_args": rollback,
-        }
+        if payload.dry_run:
+            record.rollback_payload = {
+                "execute_args": [],
+                "rollback_args": [],
+                "execute_input": None,
+                "evidence": "dry run: no infrastructure command or rollback command was created",
+            }
+        else:
+            execute, rollback, manifest = containment_adapter.quarantine_namespace(record)
+            record.rollback_payload = {
+                "execute_args": execute,
+                "execute_input": manifest,
+                "rollback_args": rollback,
+            }
     return containment_store.create(record)
 
 
@@ -158,7 +163,7 @@ def get_containment(containment_id: str):
 @app.post(
     "/containment/{containment_id}/approve",
     response_model=ContainmentRecord,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_approver_key)],
 )
 def approve_containment(containment_id: str, approval: ContainmentApproval):
     record = containment_store.get(containment_id)
@@ -171,6 +176,8 @@ def approve_containment(containment_id: str, approval: ContainmentApproval):
     record.approved_by = approval.approver
     if approval.execute_immediately:
         dry_run = record.dry_run and not approval.force_live
+        if not dry_run:
+            record.dry_run = False
         if dry_run:
             record.status = ContainmentStatus.EXECUTED
             record.execution_output = "[DRY-RUN] No infrastructure command was executed"
@@ -186,6 +193,13 @@ def approve_containment(containment_id: str, approval: ContainmentApproval):
                     "execute_args": execute,
                     "rollback_args": rollback,
                     "evidence": evidence,
+                }
+            if record.action_type == ContainmentActionType.K8S_QUARANTINE_NAMESPACE:
+                execute, rollback, manifest = containment_adapter.quarantine_namespace(record)
+                record.rollback_payload = {
+                    "execute_args": execute,
+                    "execute_input": manifest,
+                    "rollback_args": rollback,
                 }
             success, output = containment_adapter.execute(
                 record.rollback_payload["execute_args"],
@@ -203,7 +217,7 @@ def approve_containment(containment_id: str, approval: ContainmentApproval):
 @app.post(
     "/containment/{containment_id}/rollback",
     response_model=ContainmentRecord,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_approver_key)],
 )
 def rollback_containment(containment_id: str, operator: str):
     record = containment_store.get(containment_id)
@@ -211,62 +225,66 @@ def rollback_containment(containment_id: str, operator: str):
         raise HTTPException(status_code=404, detail="Containment proposal not found")
     if record.status != ContainmentStatus.EXECUTED:
         raise HTTPException(status_code=409, detail="Only executed containment can be rolled back")
-    success, output = containment_adapter.execute(record.rollback_payload["rollback_args"])
+    rollback_args = record.rollback_payload.get("rollback_args", [])
+    if record.dry_run or not rollback_args:
+        prefix = record.execution_output or ""
+        record.execution_output = (prefix + "\nRollback: no infrastructure command was run").strip()
+        record.status = ContainmentStatus.ROLLED_BACK
+        return containment_store.save(record)
+    success, output = containment_adapter.execute(rollback_args)
     prefix = record.execution_output or ""
     record.execution_output = (prefix + "\nRollback by " + operator + ": " + output).strip()
     record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
     return containment_store.save(record)
-
-
-@app.post("/security/assets", status_code=201)
+@app.post("/security/assets", status_code=201, dependencies=[Depends(require_api_key)])
 def add_security_asset(payload: Asset):
     data = payload.model_dump(mode="json")
     evidence_store.audit(None, "security.asset.add", "api", data)
     return security_store.save_asset(data)
 
 
-@app.get("/security/assets")
+@app.get("/security/assets", dependencies=[Depends(require_api_key)])
 def list_security_assets():
     return security_store.list_assets()
 
 
-@app.post("/security/vulnerabilities", status_code=201)
+@app.post("/security/vulnerabilities", status_code=201, dependencies=[Depends(require_api_key)])
 def add_vulnerability(payload: VulnerabilityFinding):
     data = payload.model_dump(mode="json")
     evidence_store.audit(None, "security.vulnerability.add", "api", data)
     return security_store.save_vulnerability(data)
 
 
-@app.get("/security/vulnerabilities")
+@app.get("/security/vulnerabilities", dependencies=[Depends(require_api_key)])
 def list_vulnerabilities():
     return security_store.list_vulnerabilities()
 
 
-@app.post("/security/sbom", status_code=201)
+@app.post("/security/sbom", status_code=201, dependencies=[Depends(require_api_key)])
 def add_sbom(payload: SBOMRecord):
     data = payload.model_dump(mode="json")
     evidence_store.audit(None, "security.sbom.add", "api", data)
     return security_store.save_sbom(data)
 
 
-@app.get("/security/sbom")
+@app.get("/security/sbom", dependencies=[Depends(require_api_key)])
 def list_sboms():
     return security_store.list_sboms()
 
 
-@app.post("/security/cryptography", status_code=201)
+@app.post("/security/cryptography", status_code=201, dependencies=[Depends(require_api_key)])
 def add_crypto_asset(payload: CryptographicAsset):
     data = payload.model_dump(mode="json")
     evidence_store.audit(None, "security.crypto.add", "api", data)
     return security_store.save_crypto_asset(data)
 
 
-@app.get("/security/cryptography")
+@app.get("/security/cryptography", dependencies=[Depends(require_api_key)])
 def list_crypto_assets():
     return security_store.list_crypto_assets()
 
 
-@app.get("/security/summary")
+@app.get("/security/summary", dependencies=[Depends(require_api_key)])
 def security_summary():
     return security_store.summary()
 
@@ -331,7 +349,7 @@ def update_incident(incident_id: str, payload: IncidentUpdate, approved: bool = 
     return store.save(incident)
 
 
-@app.delete("/incidents/{incident_id}", status_code=204)
+@app.delete("/incidents/{incident_id}", status_code=204, dependencies=[Depends(require_api_key)])
 def delete_incident(incident_id: str):
     get_or_404(incident_id)
     store.delete(incident_id)
@@ -385,12 +403,20 @@ def markdown_report(incident_id: str):
     return PlainTextResponse(render_markdown(build_investigation(get_or_404(incident_id))))
 
 
-@app.post("/containment/sweep-expired", dependencies=[Depends(require_api_key)])
+@app.post("/containment/sweep-expired", dependencies=[Depends(require_api_key), Depends(require_approver_key)])
 def sweep_expired_containment():
     records = containment_store.list_executable_due(datetime.now(timezone.utc))
     rolled_back = []
     for record in records:
-        success, output = containment_adapter.execute(record.rollback_payload["rollback_args"])
+        rollback_args = record.rollback_payload.get("rollback_args", [])
+        if record.dry_run or not rollback_args:
+            prefix = record.execution_output or ""
+            record.execution_output = (prefix + "\nTTL expiry: no infrastructure command was run").strip()
+            record.status = ContainmentStatus.ROLLED_BACK
+            containment_store.save(record)
+            rolled_back.append(record)
+            continue
+        success, output = containment_adapter.execute(rollback_args)
         prefix = record.execution_output or ""
         record.execution_output = (prefix + "\nAutomatic TTL rollback: " + output).strip()
         record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
