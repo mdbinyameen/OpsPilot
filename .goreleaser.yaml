@@ -1,8 +1,10 @@
+version: 2
 project_name: pqcheck
 
 builds:
   - id: pqcheck
-    main: ./pqcheck
+    dir: pqcheck
+    main: .
     binary: pqcheck
     env:
       - CGO_ENABLED=0
