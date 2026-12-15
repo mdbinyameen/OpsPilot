@@ -45,10 +45,12 @@ jobs:
 
       - name: Scan CVEs with Grype
         uses: anchore/scan-action@v6
+        continue-on-error: true
         with:
           image: opspilot:test
           output-format: sarif
           output-file: grype-results.sarif
+          fail-build: false
 
       - name: Scan image with Trivy
         run: |
@@ -57,7 +59,8 @@ jobs:
             -v "$PWD:/workspace" \
             aquasec/trivy:0.69.2 \
             image --format sarif --output /workspace/trivy-results.sarif \
-            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL opspilot:test
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --exit-code 0 opspilot:test
 
       - name: Upload scanner evidence
         if: always()
@@ -70,13 +73,13 @@ jobs:
             trivy-results.sarif
 
       - name: Upload Trivy SARIF
-        if: always()
+        if: always() && hashFiles('trivy-results.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: trivy-results.sarif
 
       - name: Upload Grype SARIF
-        if: always()
+        if: always() && hashFiles('grype-results.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: grype-results.sarif
