@@ -225,6 +225,17 @@ Claude-compatible and Codex-compatible project configuration is included in
 | POST | `/containment/{id}/rollback` | Roll back executed containment |
 | POST | `/containment/sweep-expired` | Automatically roll back TTL-expired executed containment |
 
+## Web UI key warning
+
+A `VITE_OPSPILOT_API_KEY` value is compiled into browser JavaScript and can be read by
+anyone who loads the page. It is suitable only for local or trusted-network use. Do not
+place `OPSPILOT_APPROVER_KEY` in the web app or `VITE_*` configuration. For shared
+deployments, add a server-side login/proxy that attaches the agent key after authentication.
+
+> OpsPilot's strongest current niche is approval-gated infrastructure containment,
+> not replacing HolmesGPT or production CVE/SBOM scanners. It is an evidence-first
+> working prototype and a candidate portfolio project until engineers validate demand.
+
 ## API-key behavior
 
 By default, `OPSPILOT_API_KEY` is unset and the API is reachable from its listener
