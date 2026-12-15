@@ -225,6 +225,17 @@ Claude-compatible and Codex-compatible project configuration is included in
 | POST | `/containment/{id}/rollback` | Roll back executed containment |
 | POST | `/containment/sweep-expired` | Automatically roll back TTL-expired executed containment |
 
+## API-key behavior
+
+By default, `OPSPILOT_API_KEY` is unset and the API is reachable from its listener
+address without authentication. Incident, report, security, and containment
+operations become authenticated when `OPSPILOT_API_KEY` is set. The signed webhook
+endpoint remains protected by `OPSPILOT_WEBHOOK_SECRET` independently.
+
+`OPSPILOT_APPROVER_KEY` is required for containment approval, rollback, and expiry
+and must differ from `OPSPILOT_API_KEY`. Run the API behind a private network or
+reverse proxy before exposing these operations.
+
 ## Docker
 
 ```bash
