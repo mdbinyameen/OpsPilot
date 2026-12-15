@@ -1,0 +1,10 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      OPSPILOT_DB: /data/opspilot.db
+    volumes:
+      - opspilot-data:/data
+volumes:
+  opspilot-data:
