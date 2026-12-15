@@ -25,6 +25,18 @@ Use this repository's `.github/workflows/pqcheck-demo.yml` as the PR-gate exampl
 
 **The evidence-first incident and CVE response layer for AI coding agents.**
 
+## Demo
+
+A VHS terminal recording can be generated with:
+
+```bash
+vhs demo.tape
+```
+
+The generated `docs/demo.gif` should show the vulnerable sandbox build, source scan,
+and explicit OpsPilot evidence push.
+
+
 [![CI](https://github.com/mdbinyameen/opspilot/actions/workflows/ci.yml/badge.svg)](https://github.com/mdbinyameen/opspilot/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
