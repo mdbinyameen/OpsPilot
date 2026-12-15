@@ -23,7 +23,12 @@ pqcheck ./your-project --push http://127.0.0.1:8000 --asset-id prod-api --format
 Use this repository's `.github/workflows/pqcheck-demo.yml` as the PR-gate example.
 
 
-**The evidence-first incident and CVE response layer for AI coding agents.**
+**An approval-gated infrastructure containment prototype for AI coding agents.**
+
+> **Current position:** OpsPilot is a portfolio/research prototype, not a replacement
+> for HolmesGPT, Trivy, Grype, or an agent policy gateway. Its strongest experimental
+> value is proving that an agent can propose a reversible infrastructure change,
+> a human approves it, and the system records an inverse rollback path.
 
 ## Demo
 
@@ -77,6 +82,17 @@ metrics, traces, deployment changes, tickets, repositories, and chat context.
 - **Safe by default:** read-only collection and explicit mutation approval.
 - **Deterministic:** JSON and Markdown reports do not depend on an AI provider.
 - **Auditable:** evidence fingerprints, redaction, and incident audit trail.
+
+## Validation thesis
+
+Before expanding features, OpsPilot is testing one hypothesis:
+
+> Infra teams will try an approval-gated undo mechanism when an automated change can
+> hurt production, but need confidence that the rollback restores the previous state.
+
+The current prototype supports scale-to-zero and namespace deny-all NetworkPolicy
+containment. It does not verify service recovery after rollback and does not provide
+an automatic keep/change TTL renewal workflow.
 
 ## 60-second architecture
 

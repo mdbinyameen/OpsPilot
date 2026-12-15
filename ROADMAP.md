@@ -38,6 +38,17 @@ feedback and community issues.
 - [ ] Runbook and ticket automation for remediation
 - [ ] Evidence-backed PQC migration control reporting
 
+## Product validation gate
+
+Do not expand the feature set until five infrastructure engineers have answered:
+
+1. When did an automated change last hurt production?
+2. How do you stop or reverse it today?
+3. Would they try this on a test cluster this week?
+
+At least two positive trial commitments are required before adding adapters or
+investigation features beyond the containment proof.
+
 ## Later
 - [ ] Optional AI provider adapters with redaction and human review
 - [ ] Multi-user deployment and role-based access
