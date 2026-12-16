@@ -54,3 +54,16 @@ investigation features beyond the containment proof.
 - [ ] Multi-user deployment and role-based access
 - [x] Incident audit trail
 - [ ] Kubernetes deployment examples
+
+
+## Reversible-action product track
+- [x] Separate agent and human approver credentials for containment
+- [x] Persist proposed inverse commands for supported Kubernetes actions
+- [x] Add replica-count preconditions to scale and restore operations
+- [ ] Add explicit keep/extend and cancel-expiry workflow
+- [ ] Add durable scheduler/worker with retry and idempotency guarantees
+- [ ] Capture post-change resource versions and reject stale rollback plans
+- [ ] Verify workload health and effective network policy after execution/rollback
+- [ ] Add adapters for Terraform plans, cloud resources, and common deployment systems
+- [ ] Add policy profiles, scoped identities, and multi-operator RBAC
+- [ ] Add integration tests against disposable Kubernetes clusters
