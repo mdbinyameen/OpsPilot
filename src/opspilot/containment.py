@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import subprocess
 from datetime import datetime, timezone
@@ -19,6 +20,8 @@ class ContainmentStatus(str, Enum):
     APPROVED = "approved"
     EXECUTED = "executed"
     ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+    KEPT = "kept"
     REJECTED = "rejected"
     FAILED = "failed"
 
@@ -44,6 +47,9 @@ class ContainmentRecord(ContainmentProposal):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     executed_at: datetime | None = None
     rollback_due_at: datetime | None = None
+    verification_output: str | None = None
+    kept_by: str | None = None
+    kept_at: datetime | None = None
 
 
 PROTECTED_NAMESPACES = {
@@ -55,6 +61,10 @@ PROTECTED_NAMESPACES = {
 }
 
 
+NAMESPACE_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+DEPLOYMENT_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?")
+
+
 def validate_guardrails(target: str) -> None:
     normalized = target.strip().lower()
     namespace = normalized.split("/", 1)[0] if "/" in normalized else normalized
@@ -62,7 +72,27 @@ def validate_guardrails(target: str) -> None:
         raise ValueError(f"Target matches protected namespace '{namespace}'")
 
 
+def validate_target(action_type: ContainmentActionType, target: str) -> tuple[str, str | None]:
+    target = target.strip()
+    validate_guardrails(target)
+    namespace, separator, deployment = target.partition("/")
+    if action_type == ContainmentActionType.K8S_SCALE_ZERO:
+        if not separator:
+            raise ValueError("Scale-zero target must use namespace/deployment")
+        if not NAMESPACE_RE.fullmatch(namespace):
+            raise ValueError("Namespace name is invalid")
+        if not DEPLOYMENT_RE.fullmatch(deployment):
+            raise ValueError("Deployment name is invalid")
+        return namespace, deployment
+    if separator:
+        raise ValueError("Namespace quarantine target must be a namespace only")
+    if not NAMESPACE_RE.fullmatch(namespace):
+        raise ValueError("Namespace name is invalid")
+    return namespace, None
+
+
 class ContainmentStore:
+
     def __init__(self, database: str = "opspilot.db"):
         self.database = database
         self._lock = RLock()
@@ -194,3 +224,17 @@ class KubernetesContainmentAdapter:
         if result.returncode != 0:
             return False, result.stderr.strip() or result.stdout.strip()
         return True, result.stdout.strip() or "Executed successfully"
+
+
+    def verify_scale_ready(self, record: ContainmentRecord) -> tuple[bool, str]:
+        namespace, separator, deployment = record.target_identifier.strip().partition("/")
+        if not separator:
+            return False, "Invalid scale-to-zero target"
+        result = self.run([
+            "rollout", "status", "deployment", deployment,
+            "-n", namespace,
+            "--timeout=30s",
+        ])
+        if result.returncode != 0:
+            return False, result.stderr.strip() or result.stdout.strip()
+        return True, result.stdout.strip() or "Rollout is complete"

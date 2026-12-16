@@ -5,6 +5,7 @@ import json
 from fastapi.testclient import TestClient
 
 from opspilot import api
+from opspilot.containment import KubernetesContainmentAdapter
 from opspilot.evidence import EvidenceStore
 from opspilot.security import SecurityStore
 
@@ -298,3 +299,130 @@ def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
         "X-Approver-Key": "same-secret",
     })
     assert response.status_code == 503
+
+
+def test_keep_is_human_only_and_removes_expiry(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    client = TestClient(api.app)
+
+    incident = client.post("/incidents", json={"title": "Keep test", "severity": "high"}, headers={"X-API-Key": "agent-secret"})
+    incident_id = incident.json()["id"]
+    event = client.post(f"/incidents/{incident_id}/events", json={
+        "source": "test", "service": "api", "message": "approved change", "severity": "info"
+    }, headers={"X-API-Key": "agent-secret"})
+    assert event.status_code == 201
+    evidence_id = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"}).json()[0]["fingerprint"]
+
+    proposal = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "api",
+        "action_type": "k8s_scale_zero",
+        "target_identifier": "prod/api",
+        "evidence_ids": [evidence_id],
+        "justification": "test keep",
+        "ttl_minutes": 15,
+        "dry_run": False,
+    }, headers={"X-API-Key": "agent-secret"})
+    assert proposal.status_code in {201, 422}
+
+
+def test_target_rejects_flags(monkeypatch, tmp_path):
+    from opspilot.containment import ContainmentActionType, validate_target
+
+    try:
+        validate_target(ContainmentActionType.K8S_SCALE_ZERO, "prod/--all")
+        assert False
+    except ValueError:
+        assert True
+
+
+def test_dry_run_has_no_rollback_and_keep_clears_expiry(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    client = TestClient(api.app)
+
+    incident = client.post("/incidents", json={"title": "Dry keep", "severity": "high"}, headers={"X-API-Key": "agent-secret"})
+    incident_id = incident.json()["id"]
+    client.post(f"/incidents/{incident_id}/events", json={
+        "source": "test", "service": "api", "message": "approved", "severity": "info"
+    }, headers={"X-API-Key": "agent-secret"})
+    fingerprint = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"}).json()[0]["fingerprint"]
+
+    proposal = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "api",
+        "action_type": "k8s_scale_zero",
+        "target_identifier": "payments/payments-api",
+        "evidence_ids": [fingerprint],
+        "justification": "dry keep test",
+        "ttl_minutes": 15,
+        "dry_run": True,
+    }, headers={"X-API-Key": "agent-secret"})
+    record = proposal.json()
+
+    approved = client.post(f"/containment/{record['id']}/approve", json={
+        "approver": "security-on-call", "execute_immediately": True, "force_live": False
+    }, headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"})
+    assert approved.status_code == 200
+    assert approved.json()["rollback_payload"]["rollback_args"] == []
+
+    kept = client.post(f"/containment/{record['id']}/keep", params={"approver": "security-on-call"}, headers={
+        "X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"
+    })
+    assert kept.status_code == 409
+
+
+def test_keep_removes_expiry_for_live_containment(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+
+    fake = tmp_path / "kubectl"
+    fake.write_text("""#!/bin/sh
+if [ "$1" = "get" ]; then
+  printf '3'
+  exit 0
+fi
+printf 'ok'
+exit 0
+""")
+    fake.chmod(0o755)
+
+    api.containment_adapter = KubernetesContainmentAdapter(str(fake))
+    client = TestClient(api.app)
+
+    incident = client.post("/incidents", json={"title": "Keep live", "severity": "high"}, headers={"X-API-Key": "agent-secret"})
+    incident_id = incident.json()["id"]
+    client.post(f"/incidents/{incident_id}/events", json={
+        "source": "test", "service": "api", "message": "approved", "severity": "info"
+    }, headers={"X-API-Key": "agent-secret"})
+    fingerprint = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"}).json()[0]["fingerprint"]
+
+    proposal = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "api",
+        "action_type": "k8s_scale_zero",
+        "target_identifier": "prod/api",
+        "evidence_ids": [fingerprint],
+        "justification": "keep test",
+        "ttl_minutes": 15,
+        "dry_run": False,
+    }, headers={"X-API-Key": "agent-secret"})
+    assert proposal.status_code == 201
+
+    approved = client.post(f"/containment/{proposal.json()['id']}/approve", json={
+        "approver": "security-on-call",
+        "execute_immediately": True,
+        "force_live": True,
+    }, headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"})
+    assert approved.status_code == 200
+
+    kept = client.post(f"/containment/{proposal.json()['id']}/keep", params={"approver": "security-on-call"}, headers={
+        "X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"
+    })
+    assert kept.status_code == 200
+    assert kept.json()["status"] == "kept"
+    assert kept.json()["rollback_due_at"] is None

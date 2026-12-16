@@ -83,6 +83,17 @@ metrics, traces, deployment changes, tickets, repositories, and chat context.
 - **Deterministic:** JSON and Markdown reports do not depend on an AI provider.
 - **Auditable:** evidence fingerprints, redaction, and incident audit trail.
 
+## Reversible Kubernetes demo
+
+Run the local kind demo and test the full propose, live approval, TTL sweep, rollback,
+verification, and human keep workflow:
+
+```bash
+docs/REVERSIBLE_DEMO.md
+```
+
+See [docs/REVERSIBLE_DEMO.md](docs/REVERSIBLE_DEMO.md).
+
 ## Validation thesis
 
 Before expanding features, OpsPilot is testing one hypothesis:
@@ -91,8 +102,9 @@ Before expanding features, OpsPilot is testing one hypothesis:
 > hurt production, but need confidence that the rollback restores the previous state.
 
 The current prototype supports scale-to-zero and namespace deny-all NetworkPolicy
-containment. It does not verify service recovery after rollback and does not provide
-an automatic keep/change TTL renewal workflow.
+containment. Live scale-to-zero rollback uses rollout verification, and expiry or manual
+rollback can mark the recovery as complete or rollback_failed. A human keep endpoint
+removes the expiry deadline; automated keep/extend renewal is not implemented.
 
 ## 60-second architecture
 

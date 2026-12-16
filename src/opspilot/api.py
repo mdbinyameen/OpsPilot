@@ -16,7 +16,7 @@ from .containment import (
     ContainmentStatus,
     ContainmentStore,
     KubernetesContainmentAdapter,
-    validate_guardrails,
+    validate_target,
 )
 from .evidence import EvidenceStore
 from .intelligence import build_investigation, render_markdown
@@ -99,7 +99,7 @@ def propose_containment(payload: ContainmentProposal):
             status_code=422, detail="At least one evidence_id must reference recorded evidence"
         )
     try:
-        validate_guardrails(payload.target_identifier)
+        validate_target(payload.action_type, payload.target_identifier)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     record = ContainmentRecord(
@@ -234,8 +234,36 @@ def rollback_containment(containment_id: str, operator: str):
     success, output = containment_adapter.execute(rollback_args)
     prefix = record.execution_output or ""
     record.execution_output = (prefix + "\nRollback by " + operator + ": " + output).strip()
-    record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
+    if not success:
+        record.status = ContainmentStatus.ROLLBACK_FAILED
+        return containment_store.save(record)
+    if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
+        verified, verification = containment_adapter.verify_scale_ready(record)
+        record.verification_output = verification
+        record.status = ContainmentStatus.ROLLED_BACK if verified else ContainmentStatus.ROLLBACK_FAILED
+    else:
+        record.status = ContainmentStatus.ROLLED_BACK
     return containment_store.save(record)
+
+
+@app.post(
+    "/containment/{containment_id}/keep",
+    response_model=ContainmentRecord,
+    dependencies=[Depends(require_api_key), Depends(require_approver_key)],
+)
+def keep_containment(containment_id: str, approver: str):
+    record = containment_store.get(containment_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Containment proposal not found")
+    if record.dry_run or record.status != ContainmentStatus.EXECUTED:
+        raise HTTPException(status_code=409, detail="Only live executed containment can be kept")
+    record.status = ContainmentStatus.KEPT
+    record.kept_by = approver
+    record.kept_at = datetime.now(timezone.utc)
+    record.rollback_due_at = None
+    return containment_store.save(record)
+
+
 @app.post("/security/assets", status_code=201, dependencies=[Depends(require_api_key)])
 def add_security_asset(payload: Asset):
     data = payload.model_dump(mode="json")
@@ -419,7 +447,17 @@ def sweep_expired_containment():
         success, output = containment_adapter.execute(rollback_args)
         prefix = record.execution_output or ""
         record.execution_output = (prefix + "\nAutomatic TTL rollback: " + output).strip()
-        record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
+        if not success:
+            record.status = ContainmentStatus.ROLLBACK_FAILED
+            containment_store.save(record)
+            rolled_back.append(record)
+            continue
+        if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
+            verified, verification = containment_adapter.verify_scale_ready(record)
+            record.verification_output = verification
+            record.status = ContainmentStatus.ROLLED_BACK if verified else ContainmentStatus.ROLLBACK_FAILED
+        else:
+            record.status = ContainmentStatus.ROLLED_BACK
         containment_store.save(record)
         rolled_back.append(record)
     return {"rolled_back": len(rolled_back), "records": rolled_back}
