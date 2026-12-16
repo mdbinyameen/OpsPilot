@@ -1,0 +1,45 @@
+name: Reversible containment kind test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind-reversible-containment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: opspilot-phase1
+      - run: kubectl config use-context kind-opspilot-phase1
+      - run: kubectl create namespace opspilot-demo
+      - run: kubectl create deployment checkout -n opspilot-demo --image=nginx:1.27 --replicas=3
+      - run: kubectl rollout status deployment/checkout -n opspilot-demo --timeout=90s
+      - run: python -m pip install -e '.[dev]'
+      - name: Start OpsPilot
+        env:
+          OPSPILOT_DB: /tmp/opspilot-phase1.db
+          OPSPILOT_API_KEY: agent-secret
+          OPSPILOT_APPROVER_KEY: human-secret
+          OPSPILOT_KUBECTL: kubectl
+        run: |
+          PYTHONPATH=$PWD/src nohup python -m uvicorn opspilot.api:app --host 127.0.0.1 --port 8000 >/tmp/opspilot.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 1; done
+      - name: Verify reversible kind rollout
+        env:
+          OPSPILOT_DB: /tmp/opspilot-phase1.db
+          OPSPILOT_URL: http://127.0.0.1:8000
+          OPSPILOT_API_KEY: agent-secret
+          OPSPILOT_APPROVER_KEY: human-secret
+        run: PYTHONPATH=$PWD/src python scripts/kind_reversible_demo.py

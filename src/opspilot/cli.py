@@ -137,6 +137,14 @@ def contain_status(containment_id: str):
     typer.echo(json.dumps(request("GET", f"/containment/{containment_id}"), indent=2))
 
 
+@app.command("contain-keep")
+def contain_keep(containment_id: str, approver: str):
+    """Human-approved keep that removes the automatic rollback deadline."""
+    approver_key = typer.prompt("Approver key", hide_input=True)
+    data = request("POST", f"/containment/{containment_id}/keep", params={"approver": approver}, headers={"X-Approver-Key": approver_key})
+    typer.echo(json.dumps(data, indent=2))
+
+
 @app.command("contain-rollback")
 def contain_rollback(containment_id: str, operator: str):
     """Roll back executed Kubernetes containment."""
