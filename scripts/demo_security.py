@@ -7,7 +7,11 @@ BASE_URL = os.getenv("OPSPILOT_URL", "http://127.0.0.1:8000")
 
 
 def request(method, path, payload=None):
-    response = httpx.request(method, BASE_URL + path, json=payload, timeout=10)
+    headers = {}
+    api_key = os.getenv("OPSPILOT_API_KEY")
+    if api_key:
+        headers["X-API-Key"] = api_key
+    response = httpx.request(method, BASE_URL + path, json=payload, headers=headers, timeout=10)
     response.raise_for_status()
     return response.json()
 

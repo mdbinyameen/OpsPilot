@@ -111,11 +111,13 @@ def test_signed_webhook_requires_exact_raw_payload(monkeypatch, tmp_path):
     monkeypatch.delenv("OPSPILOT_WEBHOOK_SECRET")
 
 
-def test_containment_dry_run_requires_real_evidence(tmp_path):
+def test_containment_dry_run_requires_real_evidence(monkeypatch, tmp_path):
     reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
     client = TestClient(api.app)
     incident = client.post(
-        "/incidents", json={"title": "Compromised payment service", "severity": "critical"}
+        "/incidents", json={"title": "Compromised payment service", "severity": "critical"}, headers={"X-API-Key": "agent-secret"}
     )
     incident_id = incident.json()["id"]
     client.post(
@@ -127,9 +129,10 @@ def test_containment_dry_run_requires_real_evidence(tmp_path):
             "message": "known exploited dependency",
             "severity": "critical",
         },
+        headers={"X-API-Key": "agent-secret"},
     )
 
-    evidence = client.get(f"/incidents/{incident_id}/evidence")
+    evidence = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"})
     evidence_id = evidence.json()[0]["fingerprint"]
 
     proposal = client.post(
@@ -144,6 +147,7 @@ def test_containment_dry_run_requires_real_evidence(tmp_path):
             "ttl_minutes": 15,
             "dry_run": True,
         },
+        headers={"X-API-Key": "agent-secret"},
     )
     assert proposal.status_code == 201
     record = proposal.json()
@@ -156,24 +160,26 @@ def test_containment_dry_run_requires_real_evidence(tmp_path):
             "execute_immediately": True,
             "force_live": False,
         },
+        headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"},
     )
     assert approved.status_code == 200
     assert approved.json()["status"] == "executed"
     assert "DRY-RUN" in approved.json()["execution_output"]
 
 
-def test_containment_rejects_protected_namespace(tmp_path):
+def test_containment_rejects_protected_namespace(monkeypatch, tmp_path):
     reset_api(tmp_path)
     client = TestClient(api.app)
     incident = client.post(
-        "/incidents", json={"title": "Core DNS incident", "severity": "critical"}
+        "/incidents", json={"title": "Core DNS incident", "severity": "critical"},
+        headers={"X-API-Key": "agent-secret"},
     )
     incident_id = incident.json()["id"]
     client.post(
         f"/incidents/{incident_id}/events",
         json={"source": "alert", "service": "dns", "message": "attack", "severity": "critical"},
     )
-    evidence_id = client.get(f"/incidents/{incident_id}/evidence").json()[0]["fingerprint"]
+    evidence_id = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"}).json()[0]["fingerprint"]
 
     response = client.post(
         "/containment/propose",
@@ -186,6 +192,7 @@ def test_containment_rejects_protected_namespace(tmp_path):
             "justification": "Contains attack evidence",
             "dry_run": True,
         },
+        headers={"X-API-Key": "agent-secret"},
     )
     assert response.status_code == 400
 
@@ -226,3 +233,68 @@ exit 1
     assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=0"]
     assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=3"]
     assert evidence == "previous_replicas=3"
+
+
+def test_approver_key_is_required_and_must_differ(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    client = TestClient(api.app)
+
+    incident = client.post("/incidents", json={"title": "Containment test", "severity": "critical"}, headers={"X-API-Key": "agent-secret"})
+    assert incident.status_code == 201
+    incident_id = incident.json()["id"]
+    evidence = client.post(f"/incidents/{incident_id}/events", json={
+        "source": "scanner",
+        "service": "payments",
+        "kind": "vulnerability",
+        "message": "known exploited dependency",
+        "severity": "critical",
+    }, headers={"X-API-Key": "agent-secret"})
+    assert evidence.status_code == 201
+    fingerprint = client.get(f"/incidents/{incident_id}/evidence", headers={"X-API-Key": "agent-secret"}).json()[0]["fingerprint"]
+
+    proposed = client.post("/containment/propose", json={
+        "incident_id": incident_id,
+        "asset_id": "payments",
+        "action_type": "k8s_scale_zero",
+        "target_identifier": "payments/payments-api",
+        "evidence_ids": [fingerprint],
+        "justification": "Confirmed vulnerability",
+        "ttl_minutes": 15,
+        "dry_run": True,
+    }, headers={"X-API-Key": "agent-secret"})
+    assert proposed.status_code == 201
+    record_id = proposed.json()["id"]
+
+    assert client.post(f"/containment/{record_id}/approve", json={
+        "approver": "security-on-call",
+        "execute_immediately": True,
+        "force_live": False,
+    }, headers={"X-API-Key": "agent-secret"}).status_code in {401, 503}
+
+    approved = client.post(f"/containment/{record_id}/approve", json={
+        "approver": "security-on-call",
+        "execute_immediately": True,
+        "force_live": False,
+    }, headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"})
+    assert approved.status_code == 200
+
+
+
+def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "same-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "same-secret")
+    client = TestClient(api.app)
+    incident = client.post(
+        "/incidents",
+        json={"title": "Test incident"},
+        headers={"X-API-Key": "same-secret"},
+    )
+    assert incident.status_code == 201
+    response = client.post("/containment/sweep-expired", headers={
+        "X-API-Key": "same-secret",
+        "X-Approver-Key": "same-secret",
+    })
+    assert response.status_code == 503

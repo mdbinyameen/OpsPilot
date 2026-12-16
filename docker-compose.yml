@@ -4,6 +4,8 @@ services:
     ports: ["8000:8000"]
     environment:
       OPSPILOT_DB: /data/opspilot.db
+      OPSPILOT_API_KEY: ${OPSPILOT_API_KEY:-}
+      OPSPILOT_APPROVER_KEY: ${OPSPILOT_APPROVER_KEY:-}
     volumes:
       - opspilot-data:/data
 volumes:

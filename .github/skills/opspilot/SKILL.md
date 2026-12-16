@@ -42,7 +42,7 @@ Use the organization profile to select native tools:
 ## Safety
 
 - Evidence collection is read-only by default.
-- `execute_mutation` requires explicit `approved=true`.
+- The `execute_mutation` tool has been removed; containment approval, rollback, and expiry require `OPSPILOT_APPROVER_KEY`.
 - Never infer root cause from correlation alone.
 - Never expose credentials or secrets in evidence or audit logs.
 - Do not silently retry or mutate unknown external systems.

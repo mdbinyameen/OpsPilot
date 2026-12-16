@@ -23,7 +23,12 @@ pqcheck ./your-project --push http://127.0.0.1:8000 --asset-id prod-api --format
 Use this repository's `.github/workflows/pqcheck-demo.yml` as the PR-gate example.
 
 
-**The evidence-first incident and CVE response layer for AI coding agents.**
+**An approval-gated infrastructure containment prototype for AI coding agents.**
+
+> **Current position:** OpsPilot is a portfolio/research prototype, not a replacement
+> for HolmesGPT, Trivy, Grype, or an agent policy gateway. Its strongest experimental
+> value is proving that an agent can propose a reversible infrastructure change,
+> a human approves it, and the system records an inverse rollback path.
 
 ## Demo
 
@@ -77,6 +82,17 @@ metrics, traces, deployment changes, tickets, repositories, and chat context.
 - **Safe by default:** read-only collection and explicit mutation approval.
 - **Deterministic:** JSON and Markdown reports do not depend on an AI provider.
 - **Auditable:** evidence fingerprints, redaction, and incident audit trail.
+
+## Validation thesis
+
+Before expanding features, OpsPilot is testing one hypothesis:
+
+> Infra teams will try an approval-gated undo mechanism when an automated change can
+> hurt production, but need confidence that the rollback restores the previous state.
+
+The current prototype supports scale-to-zero and namespace deny-all NetworkPolicy
+containment. It does not verify service recovery after rollback and does not provide
+an automatic keep/change TTL renewal workflow.
 
 ## 60-second architecture
 
@@ -225,6 +241,28 @@ Claude-compatible and Codex-compatible project configuration is included in
 | POST | `/containment/{id}/rollback` | Roll back executed containment |
 | POST | `/containment/sweep-expired` | Automatically roll back TTL-expired executed containment |
 
+## Web UI key warning
+
+A `VITE_OPSPILOT_API_KEY` value is compiled into browser JavaScript and can be read by
+anyone who loads the page. It is suitable only for local or trusted-network use. Do not
+place `OPSPILOT_APPROVER_KEY` in the web app or `VITE_*` configuration. For shared
+deployments, add a server-side login/proxy that attaches the agent key after authentication.
+
+> OpsPilot's strongest current niche is approval-gated infrastructure containment,
+> not replacing HolmesGPT or production CVE/SBOM scanners. It is an evidence-first
+> working prototype and a candidate portfolio project until engineers validate demand.
+
+## API-key behavior
+
+By default, `OPSPILOT_API_KEY` is unset and the API is reachable from its listener
+address without authentication. Incident, report, security, and containment
+operations become authenticated when `OPSPILOT_API_KEY` is set. The signed webhook
+endpoint remains protected by `OPSPILOT_WEBHOOK_SECRET` independently.
+
+`OPSPILOT_APPROVER_KEY` is required for containment approval, rollback, and expiry
+and must differ from `OPSPILOT_API_KEY`. Run the API behind a private network or
+reverse proxy before exposing these operations.
+
 ## Docker
 
 ```bash
@@ -232,6 +270,10 @@ docker compose up --build
 ```
 
 The API is on port 8000 and persists SQLite data in a named volume.
+
+The `OPSPILOT_APPROVER_KEY` must differ from `OPSPILOT_API_KEY`. Containment
+approval, rollback, and automatic expiry require `X-Approver-Key` in addition
+to `X-API-Key`. The MCP proposal tool cannot approve or execute containment.
 
 ## Safety
 

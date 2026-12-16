@@ -4,7 +4,6 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 from .adapters import KeyLookupError, discover_adapters, query_adapter
-from .approval import require_mutation_approval
 from .discovery import load_profile, merge_discovered_tools, save_profile
 from .evidence import EvidenceStore
 from .security import SecurityStore
@@ -325,19 +324,6 @@ def propose_mutation(action: str, payload: dict) -> dict:
         "audit": record,
     }
 
-
-@mcp.tool()
-def execute_mutation(action: str, payload: dict, approved: bool = False) -> dict:
-    require_mutation_approval(action, approved)
-    evidence_store = EvidenceStore(os.getenv("OPSPILOT_DB", "opspilot.db"))
-    record = evidence_store.audit(
-        None, "mutation.approved", "agent", {"action": action, "payload": payload}
-    )
-    return {
-        "executed": False,
-        "reason": "Approval recorded; integrate this call with the target MCP/server action",
-        "audit": record,
-    }
 
 
 def main():
