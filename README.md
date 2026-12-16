@@ -23,12 +23,9 @@ pqcheck ./your-project --push http://127.0.0.1:8000 --asset-id prod-api --format
 Use this repository's `.github/workflows/pqcheck-demo.yml` as the PR-gate example.
 
 
-**An approval-gated infrastructure containment prototype for AI coding agents.**
+**The reversible-action safety layer for AI infrastructure agents.**
 
-> **Current position:** OpsPilot is a portfolio/research prototype, not a replacement
-> for HolmesGPT, Trivy, Grype, or an agent policy gateway. Its strongest experimental
-> value is proving that an agent can propose a reversible infrastructure change,
-> a human approves it, and the system records an inverse rollback path.
+> **Current position:** OpsPilot complements incident investigators, scanners, and agent gateways. Its product focus is the change lifecycle: preview the mutation, capture the prior state, require independent human approval, execute through a constrained adapter, and make rollback auditable. It is an early-stage prototype, not yet a production safety guarantee.
 
 ## Demo
 
@@ -51,6 +48,18 @@ what should happen next, and who owns the action?**
 
 It connects to the tools an organization already uses. It does not replace
 Grafana, Splunk, Jira, ServiceNow, Kubernetes, cloud consoles, or scanners.
+
+## Product focus: reversible infrastructure actions
+
+An agent should not be trusted with an irreversible production change. OpsPilot is designed to put a safety boundary around infrastructure mutations:
+
+1. An agent proposes a narrowly scoped action and links the operational evidence.
+2. OpsPilot shows the target, intended mutation, captured pre-change state, and proposed inverse operation.
+3. A human approves through a separate approver credential.
+4. The adapter executes the approved action and records the result.
+5. An operator can request rollback; an external scheduler can call the expiry sweep to process due actions.
+
+The current Kubernetes adapter supports deployment scale-to-zero and a namespace NetworkPolicy proposal. These are limited examples, not general-purpose transactional rollback. Namespace NetworkPolicies are additive: pre-existing policies may still permit traffic. Validate effective policy behavior in a disposable cluster before relying on quarantine.
 
 ## Master use case: CVE blast radius
 
@@ -90,9 +99,7 @@ Before expanding features, OpsPilot is testing one hypothesis:
 > Infra teams will try an approval-gated undo mechanism when an automated change can
 > hurt production, but need confidence that the rollback restores the previous state.
 
-The current prototype supports scale-to-zero and namespace deny-all NetworkPolicy
-containment. It does not verify service recovery after rollback and does not provide
-an automatic keep/change TTL renewal workflow.
+The current prototype supports scale-to-zero and namespace NetworkPolicy containment. Replica-count preconditions reduce the risk of blindly restoring stale replica values, but do not provide full Kubernetes resource-version or application-health guarantees. Rollback must be verified. Expiry is not a background service: an external scheduler must invoke the protected sweep endpoint. A keep/extend workflow is not yet implemented.
 
 ## 60-second architecture
 
@@ -239,7 +246,7 @@ Claude-compatible and Codex-compatible project configuration is included in
 | GET | `/containment/{id}` | Inspect containment status |
 | POST | `/containment/{id}/approve` | Human-approved dry-run or live execution |
 | POST | `/containment/{id}/rollback` | Roll back executed containment |
-| POST | `/containment/sweep-expired` | Automatically roll back TTL-expired executed containment |
+| POST | `/containment/sweep-expired` | Process TTL-expired actions when called by an external scheduler |
 
 ## Web UI key warning
 
@@ -278,7 +285,9 @@ to `X-API-Key`. The MCP proposal tool cannot approve or execute containment.
 ## Safety
 
 - Evidence collection is read-only by default.
-- Mutations require explicit approval.
+- Infrastructure mutations require a separate approver credential.
+- Rollback commands are best-effort compensating actions, not guaranteed transactions.
+- TTL expiry requires an external scheduler; missed sweeps do not run themselves.
 - Secrets are redacted before persistence.
 - Raw claims remain separate from observed evidence.
 - Correlation is not proof of causation or exploitability.
