@@ -15,7 +15,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.22"
-      - run: go run ./pqcheck . --format markdown --output pqcheck-report.md
+      - run: cd pqcheck && go run . .. --format markdown --output ../pqcheck-report.md
       - uses: actions/github-script@v7
         with:
           script: |
