@@ -154,13 +154,17 @@ class KubernetesContainmentAdapter:
         except ValueError as exc:
             raise RuntimeError("Could not determine previous replica count") from exc
 
-        execute = ["scale", "deployment", deployment, "-n", namespace, "--replicas=0"]
+        execute = [
+            "scale", "deployment", deployment, "-n", namespace,
+            f"--current-replicas={previous_replicas}", "--replicas=0",
+        ]
         rollback = [
             "scale",
             "deployment",
             deployment,
             "-n",
             namespace,
+            "--current-replicas=0",
             f"--replicas={previous_replicas}",
         ]
         return execute, rollback, f"previous_replicas={previous_replicas}"

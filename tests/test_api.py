@@ -230,8 +230,8 @@ exit 1
     record = ContainmentRecord(id="cnt-test", **proposal.model_dump())
     adapter = KubernetesContainmentAdapter(str(fake))
     execute, rollback, evidence = adapter.scale_zero(record)
-    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=0"]
-    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=3"]
+    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=3", "--replicas=0"]
+    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=0", "--replicas=3"]
     assert evidence == "previous_replicas=3"
 
 
