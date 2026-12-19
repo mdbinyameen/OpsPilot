@@ -1,4 +1,6 @@
 name: Reversible Kubernetes integration
+env:
+  GIT_DEFAULT_HASH: sha256
 on:
   pull_request:
   workflow_dispatch:
