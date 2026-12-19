@@ -1,0 +1,23 @@
+name: Reversible Kubernetes integration
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: opspilot-test
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/test_kubernetes_integration.py -v
+        env:
+          OPSPILOT_KIND_TEST: "1"
+          OPSPILOT_KUBE_CONTEXT: kind-opspilot-test

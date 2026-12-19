@@ -159,11 +159,12 @@ def test_containment_dry_run_requires_real_evidence(monkeypatch, tmp_path):
             "approver": "security-on-call",
             "execute_immediately": True,
             "force_live": False,
+            "plan_digest": record["plan_digest"],
         },
         headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"},
     )
     assert approved.status_code == 200
-    assert approved.json()["status"] == "executed"
+    assert approved.json()["status"] == "simulated"
     assert "DRY-RUN" in approved.json()["execution_output"]
 
 
@@ -194,45 +195,7 @@ def test_containment_rejects_protected_namespace(monkeypatch, tmp_path):
         },
         headers={"X-API-Key": "agent-secret"},
     )
-    assert response.status_code == 400
-
-
-def test_kubernetes_scale_zero_and_rollback_use_fixed_kubectl_args(tmp_path):
-    from opspilot.containment import (
-        ContainmentActionType,
-        ContainmentProposal,
-        ContainmentRecord,
-        KubernetesContainmentAdapter,
-    )
-
-    fake = tmp_path / "kubectl"
-    fake.write_text("""#!/bin/sh
-if [ \"$1\" = \"get\" ]; then
-  printf '3'
-  exit 0
-fi
-if [ \"$1\" = \"scale\" ]; then
-  printf 'scaled'
-  exit 0
-fi
-exit 1
-""")
-    fake.chmod(0o755)
-
-    proposal = ContainmentProposal(
-        incident_id="inc-1",
-        asset_id="payments",
-        action_type=ContainmentActionType.K8S_SCALE_ZERO,
-        target_identifier="payments/payments-api",
-        evidence_ids=["fingerprint-1"],
-        justification="Contain compromised workload",
-    )
-    record = ContainmentRecord(id="cnt-test", **proposal.model_dump())
-    adapter = KubernetesContainmentAdapter(str(fake))
-    execute, rollback, evidence = adapter.scale_zero(record)
-    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=3", "--replicas=0"]
-    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=0", "--replicas=3"]
-    assert evidence == "previous_replicas=3"
+    assert response.status_code == 422
 
 
 def test_approver_key_is_required_and_must_differ(monkeypatch, tmp_path):
@@ -271,12 +234,14 @@ def test_approver_key_is_required_and_must_differ(monkeypatch, tmp_path):
         "approver": "security-on-call",
         "execute_immediately": True,
         "force_live": False,
+        "plan_digest": proposed.json()["plan_digest"],
     }, headers={"X-API-Key": "agent-secret"}).status_code in {401, 503}
 
     approved = client.post(f"/containment/{record_id}/approve", json={
         "approver": "security-on-call",
         "execute_immediately": True,
         "force_live": False,
+        "plan_digest": proposed.json()["plan_digest"],
     }, headers={"X-API-Key": "agent-secret", "X-Approver-Key": "human-secret"})
     assert approved.status_code == 200
 
@@ -298,3 +263,32 @@ def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
         "X-Approver-Key": "same-secret",
     })
     assert response.status_code == 503
+
+
+def test_full_demo_action_api(monkeypatch, tmp_path):
+    reset_api(tmp_path)
+    monkeypatch.setenv("OPSPILOT_API_KEY", "agent-secret")
+    monkeypatch.setenv("OPSPILOT_APPROVER_KEY", "human-secret")
+    client = TestClient(api.app)
+    agent = {"X-API-Key": "agent-secret"}
+    human = {**agent, "X-Approver-Key": "human-secret"}
+    incident = client.post("/incidents", json={"title":"Demo"}, headers=agent).json()
+    incident_id = incident["id"]
+    client.post(f"/incidents/{incident_id}/events", json={"source":"demo","service":"web","message":"Simulated evidence"}, headers=agent)
+    fingerprint = client.get(f"/incidents/{incident_id}/evidence", headers=agent).json()[0]["fingerprint"]
+    payload = {"incident_id":incident_id, "asset_id":"demo-web", "action_type":"demo_scale",
+               "target_identifier":"demo/web", "replicas":0, "ttl_minutes":1,
+               "justification":"Simulated maintenance", "dry_run":False, "evidence_ids":[fingerprint,"fake"]}
+    assert client.post("/containment/propose", json=payload, headers=agent).status_code == 422
+    payload["evidence_ids"] = [fingerprint]
+    r = client.post("/containment/propose", json=payload, headers=agent).json()
+    path = f"/containment/{r['id']}"
+    approval = {"approver":"on-call", "plan_digest":r["plan_digest"]}
+    assert client.post(path+"/approve", json=approval, headers=agent).status_code == 401
+    assert client.post(path+"/approve", json={**approval,"force_live":True}, headers=human).status_code == 422
+    assert client.post(path+"/approve", json={**approval,"plan_digest":"f"*64}, headers=human).status_code == 409
+    assert client.post(path+"/approve", json=approval, headers=human).json()["status"] == "executed"
+    assert client.post(path+"/keep", json={"operator":"on-call"}, headers=agent).status_code == 401
+    assert client.post(path+"/extend", json={"operator":"on-call","minutes":5}, headers=human).status_code == 200
+    assert client.post(path+"/rollback", params={"operator":"on-call"}, headers=human).json()["status"] == "rolled_back"
+    assert client.get(path+"/audit", headers=agent).json()[-1]["status"] == "rolled_back"
