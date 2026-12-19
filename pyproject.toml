@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "opspilot"
-version = "0.1.0"
-description = "Open-source evidence-first incident and CVE response orchestration for AI agents"
+version = "0.2.0"
+description = "Human-approved reversible infrastructure actions for AI agents"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
@@ -21,7 +21,6 @@ ai = ["openai>=1.30,<3"]
 [project.scripts]
 opspilot = "opspilot.cli:app"
 opspilot-mcp = "opspilot.mcp_server:main"
-opspilot-demo = "scripts.demo_security:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/opspilot"]

@@ -66,3 +66,15 @@ OpsPilot records cryptographic inventory and migration status. It does not claim
 that an organization is quantum-safe based on inventory data alone. Readiness requires
 verified crypto-agility, vendor support, protocol migration, key and certificate
 rotation, and operational validation.
+
+## Reversible-action safety boundary
+
+The experimental live adapter is limited to Deployment replica changes, requires
+explicit enablement and a context/namespace allowlist, and uses an exact-plan
+approval digest and separate human key. Keep the service private and isolate its
+Kubernetes credentials. Do not treat a replica count restoration as application
+recovery. Expiry depends on the worker and target availability; review retry and
+manual-attention states. Shared keys do not establish individual identity, and
+SQLite audit entries are not tamper-resistant. See the
+[operator guide](docs/REVERSIBLE_ACTIONS.md). Redaction is heuristic: never submit
+secrets, even in fields expected to be redacted.
