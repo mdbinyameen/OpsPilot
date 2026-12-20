@@ -274,6 +274,23 @@ def security_summary():
     return security_store.summary()
 
 
+@app.get("/follow-ups", dependencies=[Depends(require_api_key)])
+def follow_ups(
+    owner: str | None = None,
+    unassigned: bool = False,
+    overdue: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+):
+
+    if not 1 <= limit <= 500 or offset < 0:
+        raise HTTPException(422, "Use limit 1–500 and a nonnegative offset")
+    if owner is not None and (unassigned or not owner.strip()):
+        raise HTTPException(422, "Specify a nonempty owner or use unassigned alone")
+    key = "" if unassigned else owner.strip().casefold() if owner else None
+    return store.follow_ups(key, overdue, limit, offset)
+
+
 @app.get("/incidents", response_model=list[Incident], dependencies=[Depends(require_api_key)])
 def list_incidents(
     status: str | None = None, severity: str | None = None, limit: int = 100, offset: int = 0
