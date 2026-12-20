@@ -33,6 +33,21 @@ def create(title: str, severity: str = "medium", summary: str = ""):
     typer.echo(json.dumps(data, indent=2))
 
 
+@app.command("follow-ups")
+def follow_ups(
+    owner: str = "",
+    unassigned: bool = False,
+    overdue: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+):
+    """Show pending incident actions, earliest deadlines first."""
+    params = dict(unassigned=unassigned, overdue=overdue, limit=limit, offset=offset)
+    if owner:
+        params["owner"] = owner
+    typer.echo(json.dumps(request("GET", "/follow-ups", params=params), indent=2))
+
+
 @app.command("list")
 def list_incidents():
     typer.echo(json.dumps(request("GET", "/incidents"), indent=2))

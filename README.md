@@ -130,3 +130,15 @@ The disposable kind integration test runs separately in CI. Local unit tests sim
 See [roadmap](ROADMAP.md), [contributing](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md) and [security](SECURITY.md). Please use synthetic data and disposable test clusters.
 
 Apache-2.0 · [LICENSE](LICENSE).
+
+## Shift handoff
+
+Run `opspilot follow-ups` for open actions across all incidents, including resolved
+ones. Use `--owner "Team A" --overdue` for a team's late work or `--unassigned`
+to find ownership gaps. Owner matching ignores case and surrounding spaces.
+
+The CLI returns JSON from `GET /follow-ups` using the existing API key settings.
+Counts cover all filtered matches before pagination. Use `--limit 50 --offset 50`
+for the second page of 50. Earliest deadlines come first, unscheduled tasks last.
+Dates without a time zone use UTC. Each request evaluates deadlines at its own
+`as_of` timestamp, so results may change between pages.
