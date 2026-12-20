@@ -1,8 +1,11 @@
 import hashlib
 import hmac
+import logging
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from threading import Event as ThreadEvent
+from threading import Thread
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,13 +13,14 @@ from pydantic import BaseModel, Field
 
 from .approval import require_mutation_approval
 from .containment import (
-    ContainmentActionType,
+    Conflict,
     ContainmentProposal,
     ContainmentRecord,
     ContainmentStatus,
     ContainmentStore,
-    KubernetesContainmentAdapter,
-    validate_guardrails,
+    DemoScaleProvider,
+    ProviderUnavailable,
+    ReversibleActions,
 )
 from .evidence import EvidenceStore
 from .intelligence import build_investigation, render_markdown
@@ -34,19 +38,58 @@ from .models import (
 from .security import SecurityStore
 from .store import IncidentStore
 
-app = FastAPI(
-    title="OpsPilot API", version="0.1.0", description="Local-first incident intelligence API."
-)
 database = os.getenv("OPSPILOT_DB", "opspilot.db")
 store = IncidentStore(database)
 evidence_store = EvidenceStore(database)
 security_store = SecurityStore(database)
 containment_store = ContainmentStore(database)
-containment_adapter = KubernetesContainmentAdapter(os.getenv("OPSPILOT_KUBECTL", "kubectl"))
+actions = ReversibleActions(containment_store)
+logger = logging.getLogger(__name__)
+worker_healthy = False
+
+
+def action_service():
+    # One service instance per database (tests can replace the store).
+    global actions
+    if actions.store is not containment_store:
+        actions = ReversibleActions(containment_store)
+    return actions
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global worker_healthy
+    stop = ThreadEvent()
+    interval = max(1, min(60, int(os.getenv("OPSPILOT_SWEEP_SECONDS", "5"))))
+
+    def expiry_loop():
+        global worker_healthy
+        while not stop.is_set():
+            try:
+                action_service().sweep()
+                worker_healthy = True
+            except Exception:
+                worker_healthy = False
+                logger.exception("Reversible action recovery sweep failed")
+            stop.wait(interval)
+
+    with containment_store.exclusive_service():
+        worker = Thread(target=expiry_loop, name="opspilot-expiry")
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+            worker_healthy = False
+
+
+app = FastAPI(title="OpsPilot API", version="0.2.0",
+              description="Human-approved reversible infrastructure changes.", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("OPSPILOT_CORS_ORIGINS", "*").split(",")],
+    allow_origins=[origin.strip() for origin in os.getenv("OPSPILOT_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -74,168 +117,110 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "opspilot-api"}
+    return {"status": "ok", "service": "opspilot-api", "expiry_worker_healthy": worker_healthy}
 
 
 class ContainmentApproval(BaseModel):
     approver: str = Field(min_length=1, max_length=120)
+    plan_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     execute_immediately: bool = True
     force_live: bool = False
 
 
-@app.post(
-    "/containment/propose",
-    response_model=ContainmentRecord,
-    status_code=201,
-    dependencies=[Depends(require_api_key)],
-)
+class ContainmentDecision(BaseModel):
+    operator: str = Field(min_length=1, max_length=120)
+    minutes: int = Field(default=0, ge=0, le=1440)
+
+
+def action_call(call, *args, **kwargs):
+    try:
+        return call(*args, **kwargs)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Action not found") from exc
+    except Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProviderUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/containment/propose", response_model=ContainmentRecord, status_code=201,
+          dependencies=[Depends(require_api_key)])
 def propose_containment(payload: ContainmentProposal):
     get_or_404(payload.incident_id)
-    valid_fingerprints = {
-        item.get("fingerprint") for item in evidence_store.list_evidence(payload.incident_id)
-    }
-    if not any(evidence_id in valid_fingerprints for evidence_id in payload.evidence_ids):
-        raise HTTPException(
-            status_code=422, detail="At least one evidence_id must reference recorded evidence"
-        )
-    try:
-        validate_guardrails(payload.target_identifier)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    record = ContainmentRecord(
-        id=f"cnt-{uuid.uuid4().hex[:12]}",
-        proposed_by="mcp-agent",
-        **payload.model_dump(),
-    )
-    if payload.action_type == ContainmentActionType.K8S_SCALE_ZERO:
-        if payload.dry_run:
-            parts = payload.target_identifier.strip().split("/", 1)
-            if len(parts) != 2:
-                raise HTTPException(
-                    status_code=422, detail="Scale-zero target must use namespace/deployment"
-                )
-            namespace, deployment = parts
-            record.rollback_payload = {
-                "execute_args": [],
-                "rollback_args": [],
-                "evidence": "dry run: no infrastructure command or rollback command was created",
-            }
-        else:
-            try:
-                execute, rollback, evidence = containment_adapter.scale_zero(record)
-            except (RuntimeError, ValueError) as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            record.rollback_payload = {
-                "execute_args": execute,
-                "rollback_args": rollback,
-                "evidence": evidence,
-            }
-    else:
-        if payload.dry_run:
-            record.rollback_payload = {
-                "execute_args": [],
-                "rollback_args": [],
-                "execute_input": None,
-                "evidence": "dry run: no infrastructure command or rollback command was created",
-            }
-        else:
-            execute, rollback, manifest = containment_adapter.quarantine_namespace(record)
-            record.rollback_payload = {
-                "execute_args": execute,
-                "execute_input": manifest,
-                "rollback_args": rollback,
-            }
-    return containment_store.create(record)
+    fingerprints = {item.get("fingerprint") for item in evidence_store.list_evidence(payload.incident_id)}
+    if not set(payload.evidence_ids).issubset(fingerprints):
+        raise HTTPException(status_code=422, detail="Every evidence_id must reference evidence for this incident")
+    record = ContainmentRecord(id=f"cnt-{uuid.uuid4().hex}", **payload.model_dump())
+    return action_call(action_service().prepare, record)
 
 
-@app.get(
-    "/containment/{containment_id}",
-    response_model=ContainmentRecord,
-    dependencies=[Depends(require_api_key)],
-)
+@app.get("/containment", response_model=list[ContainmentRecord], dependencies=[Depends(require_api_key)])
+def list_containment():
+    return containment_store.list()
+
+
+@app.get("/containment/demo-target", dependencies=[Depends(require_api_key)])
+def demo_target():
+    return DemoScaleProvider(containment_store).read("demo/web")
+
+
+@app.get("/containment/{containment_id}/state", dependencies=[Depends(require_api_key)])
+def observe_containment(containment_id: str):
+    return action_call(action_service().observe, containment_id)
+
+
+@app.get("/containment/{containment_id}", response_model=ContainmentRecord, dependencies=[Depends(require_api_key)])
 def get_containment(containment_id: str):
-    record = containment_store.get(containment_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Containment proposal not found")
-    return record
+    return action_call(action_service().get, containment_id)
 
 
-@app.post(
-    "/containment/{containment_id}/approve",
-    response_model=ContainmentRecord,
-    dependencies=[Depends(require_api_key), Depends(require_approver_key)],
-)
+@app.get("/containment/{containment_id}/audit", dependencies=[Depends(require_api_key)])
+def containment_audit(containment_id: str):
+    action_call(action_service().get, containment_id)
+    return containment_store.audit(containment_id)
+
+
+@app.post("/containment/{containment_id}/approve", response_model=ContainmentRecord,
+          dependencies=[Depends(require_api_key), Depends(require_approver_key)])
 def approve_containment(containment_id: str, approval: ContainmentApproval):
-    record = containment_store.get(containment_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Containment proposal not found")
-    if record.status != ContainmentStatus.PENDING_APPROVAL:
-        raise HTTPException(status_code=409, detail="Containment proposal is not pending approval")
-
-    record.status = ContainmentStatus.APPROVED
-    record.approved_by = approval.approver
-    if approval.execute_immediately:
-        dry_run = record.dry_run and not approval.force_live
-        if not dry_run:
-            record.dry_run = False
-        if dry_run:
-            record.status = ContainmentStatus.EXECUTED
-            record.execution_output = "[DRY-RUN] No infrastructure command was executed"
-            record.executed_at = datetime.now(timezone.utc)
-            record.rollback_due_at = record.executed_at + timedelta(minutes=record.ttl_minutes)
-        else:
-            if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
-                try:
-                    execute, rollback, evidence = containment_adapter.scale_zero(record)
-                except (RuntimeError, ValueError) as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
-                record.rollback_payload = {
-                    "execute_args": execute,
-                    "rollback_args": rollback,
-                    "evidence": evidence,
-                }
-            if record.action_type == ContainmentActionType.K8S_QUARANTINE_NAMESPACE:
-                execute, rollback, manifest = containment_adapter.quarantine_namespace(record)
-                record.rollback_payload = {
-                    "execute_args": execute,
-                    "execute_input": manifest,
-                    "rollback_args": rollback,
-                }
-            success, output = containment_adapter.execute(
-                record.rollback_payload["execute_args"],
-                record.rollback_payload.get("execute_input"),
-            )
-            record.execution_output = output
-            record.executed_at = datetime.now(timezone.utc) if success else None
-            record.rollback_due_at = (
-                record.executed_at + timedelta(minutes=record.ttl_minutes) if success else None
-            )
-            record.status = ContainmentStatus.EXECUTED if success else ContainmentStatus.FAILED
-    return containment_store.save(record)
+    if approval.force_live or not approval.execute_immediately:
+        raise HTTPException(status_code=422, detail="Approval cannot alter the plan or defer execution")
+    record = action_call(action_service().get, containment_id)
+    if not record.dry_run and record.rollback_payload.get("mode") == "kubernetes" and not worker_healthy:
+        raise HTTPException(status_code=503, detail="Expiry worker is unavailable; live execution refused")
+    return action_call(action_service().approve, containment_id, approval.approver, approval.plan_digest)
 
 
-@app.post(
-    "/containment/{containment_id}/rollback",
-    response_model=ContainmentRecord,
-    dependencies=[Depends(require_api_key), Depends(require_approver_key)],
-)
+@app.post("/containment/{containment_id}/rollback", response_model=ContainmentRecord,
+          dependencies=[Depends(require_api_key), Depends(require_approver_key)])
 def rollback_containment(containment_id: str, operator: str):
-    record = containment_store.get(containment_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Containment proposal not found")
-    if record.status != ContainmentStatus.EXECUTED:
-        raise HTTPException(status_code=409, detail="Only executed containment can be rolled back")
-    rollback_args = record.rollback_payload.get("rollback_args", [])
-    if record.dry_run or not rollback_args:
-        prefix = record.execution_output or ""
-        record.execution_output = (prefix + "\nRollback: no infrastructure command was run").strip()
-        record.status = ContainmentStatus.ROLLED_BACK
-        return containment_store.save(record)
-    success, output = containment_adapter.execute(rollback_args)
-    prefix = record.execution_output or ""
-    record.execution_output = (prefix + "\nRollback by " + operator + ": " + output).strip()
-    record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
-    return containment_store.save(record)
+    if not operator.strip() or len(operator) > 120:
+        raise HTTPException(status_code=422, detail="Operator name required (max 120 characters)")
+    return action_call(action_service().rollback, containment_id, operator)
+
+
+@app.post("/containment/{containment_id}/keep", response_model=ContainmentRecord,
+          dependencies=[Depends(require_api_key), Depends(require_approver_key)])
+def keep_containment(containment_id: str, decision: ContainmentDecision):
+    return action_call(action_service().decide, containment_id, decision.operator, "keep")
+
+
+@app.post("/containment/{containment_id}/extend", response_model=ContainmentRecord,
+          dependencies=[Depends(require_api_key), Depends(require_approver_key)])
+def extend_containment(containment_id: str, decision: ContainmentDecision):
+    if decision.minutes < 1:
+        raise HTTPException(status_code=422, detail="Extension must be at least one minute")
+    return action_call(action_service().decide, containment_id, decision.operator, "extend", decision.minutes)
+
+
+@app.post("/containment/{containment_id}/reject", response_model=ContainmentRecord,
+          dependencies=[Depends(require_api_key), Depends(require_approver_key)])
+def reject_containment(containment_id: str, decision: ContainmentDecision):
+    return action_call(action_service().decide, containment_id, decision.operator, "reject")
+
+
 @app.post("/security/assets", status_code=201, dependencies=[Depends(require_api_key)])
 def add_security_asset(payload: Asset):
     data = payload.model_dump(mode="json")
@@ -287,6 +272,23 @@ def list_crypto_assets():
 @app.get("/security/summary", dependencies=[Depends(require_api_key)])
 def security_summary():
     return security_store.summary()
+
+
+@app.get("/follow-ups", dependencies=[Depends(require_api_key)])
+def follow_ups(
+    owner: str | None = None,
+    unassigned: bool = False,
+    overdue: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+):
+
+    if not 1 <= limit <= 500 or offset < 0:
+        raise HTTPException(422, "Use limit 1–500 and a nonnegative offset")
+    if owner is not None and (unassigned or not owner.strip()):
+        raise HTTPException(422, "Specify a nonempty owner or use unassigned alone")
+    key = "" if unassigned else owner.strip().casefold() if owner else None
+    return store.follow_ups(key, overdue, limit, offset)
 
 
 @app.get("/incidents", response_model=list[Incident], dependencies=[Depends(require_api_key)])
@@ -360,6 +362,7 @@ def add_event(incident_id: str, payload: EventCreate):
     incident = get_or_404(incident_id)
     event = Event(**payload.model_dump())
     normalized = evidence_store.add_evidence(incident_id, event.model_dump(mode="json"))
+    event.message = normalized["message"]
     incident.events.append(event)
     store.save(incident)
     evidence_store.audit(incident_id, "evidence.add", normalized["captured_by"], normalized)
@@ -385,6 +388,7 @@ async def add_signed_webhook_event(
         raise HTTPException(status_code=422, detail="Invalid webhook event payload") from exc
     event = Event(**payload.model_dump())
     normalized = evidence_store.add_evidence(incident_id, event.model_dump(mode="json"))
+    event.message = normalized["message"]
     incident.events.append(event)
     store.save(incident)
     evidence_store.audit(incident_id, "evidence.webhook", normalized["captured_by"], normalized)
@@ -405,21 +409,8 @@ def markdown_report(incident_id: str):
 
 @app.post("/containment/sweep-expired", dependencies=[Depends(require_api_key), Depends(require_approver_key)])
 def sweep_expired_containment():
-    records = containment_store.list_executable_due(datetime.now(timezone.utc))
-    rolled_back = []
-    for record in records:
-        rollback_args = record.rollback_payload.get("rollback_args", [])
-        if record.dry_run or not rollback_args:
-            prefix = record.execution_output or ""
-            record.execution_output = (prefix + "\nTTL expiry: no infrastructure command was run").strip()
-            record.status = ContainmentStatus.ROLLED_BACK
-            containment_store.save(record)
-            rolled_back.append(record)
-            continue
-        success, output = containment_adapter.execute(rollback_args)
-        prefix = record.execution_output or ""
-        record.execution_output = (prefix + "\nAutomatic TTL rollback: " + output).strip()
-        record.status = ContainmentStatus.ROLLED_BACK if success else ContainmentStatus.FAILED
-        containment_store.save(record)
-        rolled_back.append(record)
-    return {"rolled_back": len(rolled_back), "records": rolled_back}
+    records = action_service().sweep()
+    return {"rolled_back": sum(r.status == ContainmentStatus.ROLLED_BACK for r in records),
+            "needs_attention": sum(r.status == ContainmentStatus.NEEDS_ATTENTION for r in records),
+            "retry_pending": sum(r.status == ContainmentStatus.ROLLBACK_PENDING for r in records),
+            "records": records}

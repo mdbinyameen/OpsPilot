@@ -1,54 +1,32 @@
 # Architecture
 
-OpsPilot v0.1 is a local-first, single-instance application.
+OpsPilot is a single-instance, local-first service. No AI provider is required.
 
 ```text
-Agent / MCP skill / existing organization MCP servers
-          |
-          v
-      FastAPI
-          |
-          v
-  Normalized evidence + audit store (SQLite)
-          |
-          v
- Correlation + report engine
-          |
-     +----+----+
-     |         |
-   CLI      React UI
+ Agent / CLI / MCP       Human operator / CLI / dashboard
+          |                           |
+          +------ FastAPI + keys -----+
+                         |
+             ReversibleActions service
+                         |
+              serialized transitions
+              /           |          \
+        evidence      SQLite       provider
+         ledger       journal       /    \
+                    + audit       demo  Kubernetes
+                         |
+                 lifespan expiry worker
 ```
 
-## Design principles
-- Core incident capture and reporting must work without an AI provider.
-- Correlation is transparent and based on timestamps and explicit metadata.
-- Reports distinguish recorded facts from hypotheses.
-- Integrations should be adapters, not hard dependencies.
-- Sensitive operational data should remain under operator control.
+## Lifecycle
+An evidence-linked typed proposal snapshots resource identity and prior state. The digest binds the exact plan to approval. An execution intent, actor and deadline are stored atomically with the audit entry **before** provider I/O. A provider compares resource identity and version and changes only supported fields. The response and configuration status are recorded; a separate state check reports observed replica readiness.
 
-## Current limitations
-The original local MVP does not provide multi-tenancy, distributed storage, high availability, or production-grade external queueing. API key protection and incident audit storage are available; full role-based access and retention policies remain roadmap work.
-Do not expose the API directly to the public internet. SQLite is intended for
-local evaluation and small deployments.
+The worker scans persistent leases and in-flight actions on startup and periodically. It serializes with human operations, never blindly repeats an uncertain mutation, checks ownership and drift before compensation, and records retries or manual-attention outcomes. A database lock held for the lifespan prevents two service processes working on the same local database. This is not a distributed transaction or highly available scheduler.
 
+The demo adapter provides durable, deterministic simulated replica changes. The live adapter uses explicit Kubernetes context, namespace allowlist and fixed JSON Patch operations. An annotation identifies the action; rollback restores the old replica count and original marker. A kept action leaves a historical marker that a subsequent approved change may replace. Namespace quarantine is disabled because NetworkPolicy cannot guarantee isolation.
 
-## Agent orchestration flow
+## Evidence
+Existing agents and scanners can send incidents, evidence and findings; normalization, deduplication, heuristic redaction, claims and report generation are retained. Read integrations are operator-configured and must be trusted.
 
-```text
-Visible MCP tools
-      |
-      v
-Organization discovery -> capability profile -> source routing
-      |
-      v
-Read-only evidence collection -> normalization -> redaction -> dedupe
-      |
-      v
-Incident timeline -> hypotheses/claims -> approval-gated actions
-      |
-      v
-Audit log + deterministic report
-```
-
-Fallback HTTP/CLI adapters are optional. Official organization MCP servers remain
-preferred. The agent must never mutate external systems without explicit approval.
+## Boundaries
+Keep agent and approver keys separate. Do not give an agent direct access to the database, kubeconfig or approval credentials. The audit log is not tamper-resistant. SQLite and shared keys are suitable for local evaluation, not multi-tenant enterprise use. See [operator guide](REVERSIBLE_ACTIONS.md) for recovery and safety limits.

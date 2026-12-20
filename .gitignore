@@ -8,6 +8,10 @@ htmlcov/
 venv/
 .env
 *.db
+*.db.worker-lock
+*.db-journal
+*.db-wal
+*.db-shm
 dist/
 build/
 *.egg-info/
