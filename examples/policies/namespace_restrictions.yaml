@@ -1,0 +1,9 @@
+name: NamespaceRestrictionsPolicy
+description: Restricts deployment to specific namespaces
+restrictions:
+  namespace:
+    allowed:
+      - production
+      - staging
+    denied:
+      - default

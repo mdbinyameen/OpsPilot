@@ -1,0 +1,6 @@
+name: ProductionApprovalPolicy
+description: Ensures production resources require approval before deployment
+requirements:
+  production_approval:
+    enabled: true
+    description: Production resources must be approved before deployment
