@@ -1,29 +1,49 @@
+"""Typed, reversible infrastructure changes. No agent-supplied commands."""
+from __future__ import annotations
+
+import hashlib
 import json
+import logging
+import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from threading import RLock
+from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from .db import connect, prepare
+from .auth import auth_store
+from .db import OperationLock, connect, errors, is_postgres, prepare
+
+logger = logging.getLogger(__name__)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class ContainmentActionType(str, Enum):
-    K8S_QUARANTINE_NAMESPACE = "k8s_quarantine_namespace"
+    K8S_QUARANTINE_NAMESPACE = "k8s_quarantine_namespace"  # legacy read-only
     K8S_SCALE_ZERO = "k8s_scale_zero"
+    K8S_SCALE = "k8s_scale"
+    DEMO_SCALE = "demo_scale"
 
 
 class ContainmentStatus(str, Enum):
     PENDING_APPROVAL = "pending_approval"
-    APPROVED = "approved"
+    APPROVED = "approved"  # legacy read-only
     EXECUTING = "executing"
     EXECUTED = "executed"
+    SIMULATED = "simulated"
+    ROLLING_BACK = "rolling_back"
+    ROLLBACK_PENDING = "rollback_pending"
     ROLLED_BACK = "rolled_back"
-    ROLLBACK_FAILED = "rollback_failed"
+    KEPT = "kept"
     REJECTED = "rejected"
     FAILED = "failed"
+    NEEDS_ATTENTION = "needs_attention"
 
 
 class ContainmentProposal(BaseModel):
@@ -31,106 +51,88 @@ class ContainmentProposal(BaseModel):
     asset_id: str
     action_type: ContainmentActionType
     target_identifier: str
-    evidence_ids: list[str] = Field(min_length=1)
+    replicas: int = Field(default=0, ge=0, le=100)
+    evidence_ids: list[str] = Field(min_length=1, max_length=100)
     justification: str = Field(min_length=1, max_length=3000)
-    ttl_minutes: int = Field(default=60, ge=5, le=1440)
+    ttl_minutes: int = Field(default=15, ge=1, le=1440)
     dry_run: bool = True
 
 
 class ContainmentRecord(ContainmentProposal):
     id: str
     status: ContainmentStatus = ContainmentStatus.PENDING_APPROVAL
-    proposed_by: str = "mcp-agent"
+    proposed_by: str = "agent"
     approved_by: str | None = None
     rollback_payload: dict = Field(default_factory=dict)
+    plan_digest: str | None = None
     execution_output: str | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=utcnow)
     executed_at: datetime | None = None
     rollback_due_at: datetime | None = None
-    kube_context: str | None = None
-    # False on records created before the background worker existed. Those need a human.
-    auto_rollback: bool = False
-
-    def can_roll_back(self, now: datetime) -> bool:
-        if self.status == ContainmentStatus.EXECUTED:
-            return True
-        if self.rollback_due_at is None:
-            return False
-        if self.status == ContainmentStatus.EXECUTING:
-            # Before the deadline the command may still be running. After it, the API crashed.
-            return self.rollback_due_at <= now
-        return self.status in {ContainmentStatus.FAILED, ContainmentStatus.ROLLBACK_FAILED}
+    retry_at: datetime | None = None
+    rollback_attempts: int = 0
+    rollback_write_started: bool = False
+    applied_state: dict | None = None
+    restored_state: dict | None = None
 
 
-PROTECTED_NAMESPACES = {
-    "kube-system",
-    "kube-public",
-    "kube-node-lease",
-    "default",
-    "opspilot",
-}
+PROTECTED_NAMESPACES = {"default", "kube-system", "kube-public", "kube-node-lease", "opspilot"}
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+IN_CLUSTER = "in-cluster"
+MARKER = "opspilot.io/reversible-action"
+MARKER_PATH = "/metadata/annotations/opspilot.io~1reversible-action"
+
+
+class Conflict(ValueError):
+    """A stale or ambiguous state; do not overwrite it."""
+
+
+class ProviderUnavailable(RuntimeError):
+    """Provider error, possibly after a change was accepted."""
 
 
 def validate_guardrails(target: str) -> None:
-    normalized = target.strip().lower()
-    namespace = normalized.split("/", 1)[0] if "/" in normalized else normalized
-    if namespace in PROTECTED_NAMESPACES:
-        raise ValueError(f"Target matches protected namespace '{namespace}'")
+    parts = target.split("/")
+    if parts[0] in PROTECTED_NAMESPACES:
+        raise ValueError(f"Target matches protected namespace '{parts[0]}'")
+    if len(parts) != 2 or not all(DNS_LABEL.fullmatch(part) for part in parts):
+        raise ValueError("Target must be namespace/deployment using DNS labels")
 
 
-_LABEL = r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?"
-_NAMESPACE = re.compile(_LABEL)
-_DEPLOYMENT = re.compile(rf"{_LABEL}(\.{_LABEL})*")
-
-
-def parse_target(action_type: ContainmentActionType, target: str) -> tuple[str, str]:
-    """Return (namespace, deployment). Strict names stop a target becoming a kubectl flag."""
-    namespace, slash, deployment = target.strip().partition("/")
-    if action_type == ContainmentActionType.K8S_SCALE_ZERO:
-        if not slash:
-            raise ValueError("Scale-zero target must use namespace/deployment")
-        if len(deployment) > 253 or not _DEPLOYMENT.fullmatch(deployment):
-            raise ValueError("Target deployment is not a valid Kubernetes name")
-    elif slash:
-        raise ValueError("Namespace quarantine target must be a namespace only")
-    if not _NAMESPACE.fullmatch(namespace):
-        raise ValueError("Target namespace is not a valid Kubernetes name")
-    return namespace, deployment
+def digest(record: ContainmentRecord) -> str:
+    data = {**ContainmentProposal.model_validate(record.model_dump()).model_dump(mode="json"),
+            "id": record.id, "plan": record.rollback_payload}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class ContainmentStore:
     def __init__(self, database: str = "opspilot.db"):
+        if database == ":memory:":
+            raise ValueError("Reversible actions require a persistent database")
         self.database = database
-        self._lock = RLock()
         prepare(database)
-        with self._connect() as connection:
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS containment (
-                    id TEXT PRIMARY KEY,
-                    payload TEXT NOT NULL
-                )
-            """)
+        with self.connect() as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS containment (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            connection.execute("""CREATE TABLE IF NOT EXISTS containment_audit (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL,
+                timestamp TEXT NOT NULL, actor TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS demo_targets (
+                name TEXT PRIMARY KEY, replicas INTEGER NOT NULL, revision INTEGER NOT NULL,
+                marker TEXT
+            )""")
+            connection.execute(
+                "INSERT INTO demo_targets(name,replicas,revision,marker) "
+                "VALUES ('demo/web', 3, 1, NULL) ON CONFLICT(name) DO NOTHING"
+            )
 
-    def _connect(self):
+    def connect(self):
         return connect(self.database)
 
-    def create(self, record: ContainmentRecord) -> ContainmentRecord:
-        with self._lock, self._connect() as connection:
-            connection.execute(
-                "INSERT INTO containment(id,payload) VALUES (?,?)",
-                (record.id, record.model_dump_json()),
-            )
-        return record
-
-    def list_records(self) -> list[ContainmentRecord]:
-        with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                "SELECT payload FROM containment ORDER BY rowid DESC"
-            ).fetchall()
-            return [ContainmentRecord.model_validate_json(row[0]) for row in rows]
-
     def counts(self) -> list[tuple[str, bool, int]]:
-        with self._lock, self._connect() as connection:
+        with self.connect() as connection:
             rows = connection.execute(
                 "SELECT json_extract(payload, '$.status'), json_extract(payload, '$.dry_run'), COUNT(*) "
                 "FROM containment GROUP BY 1, 2 ORDER BY 1, 2"
@@ -138,239 +140,379 @@ class ContainmentStore:
         # SQLite returns 1 for a JSON true, PostgreSQL returns the text.
         return [(status, dry_run in (1, "true"), count) for status, dry_run, count in rows]
 
-    def get(self, record_id: str) -> ContainmentRecord | None:
-        with self._lock, self._connect() as connection:
-            row = connection.execute(
-                "SELECT payload FROM containment WHERE id=?",
-                (record_id,),
-            ).fetchone()
-        return ContainmentRecord.model_validate_json(row[0]) if row else None
-
-    def list_executable_due(self, now: datetime) -> list[ContainmentRecord]:
-        with self._lock, self._connect() as connection:
-            rows = connection.execute("SELECT payload FROM containment").fetchall()
-        records = [ContainmentRecord.model_validate_json(row[0]) for row in rows]
-        return [
-            record
-            for record in records
-            if record.rollback_due_at is not None
-            and record.rollback_due_at <= now
-            and record.can_roll_back(now)
-        ]
-
-    def save(self, record: ContainmentRecord) -> ContainmentRecord:
-        with self._lock, self._connect() as connection:
+    def _write(self, record: ContainmentRecord, actor: str, detail: str, create: bool = False):
+        with self.connect() as connection:
+            if create:
+                connection.execute("INSERT INTO containment(id,payload) VALUES (?,?)", (record.id, record.model_dump_json()))
+            else:
+                connection.execute("UPDATE containment SET payload=? WHERE id=?", (record.model_dump_json(), record.id))
             connection.execute(
-                "UPDATE containment SET payload=? WHERE id=?",
-                (record.model_dump_json(), record.id),
+                "INSERT INTO containment_audit(record_id,timestamp,actor,status,detail) VALUES (?,?,?,?,?)",
+                (record.id, utcnow().isoformat(), actor, record.status.value, detail),
             )
         return record
 
-    def transition(self, record: ContainmentRecord, *expected: ContainmentStatus) -> bool:
-        """Save only if the stored status is still one of `expected`."""
-        marks = ",".join("?" * len(expected))
-        with self._lock, self._connect() as connection:
-            cursor = connection.execute(
-                f"UPDATE containment SET payload=? WHERE id=? "
-                f"AND json_extract(payload, '$.status') IN ({marks})",
-                (record.model_dump_json(), record.id, *(status.value for status in expected)),
+    def create(self, record: ContainmentRecord):
+        return self._write(record, record.proposed_by, "Plan created", create=True)
+
+    def save(self, record: ContainmentRecord, actor: str = "system", detail: str = "State updated"):
+        return self._write(record, actor, detail)
+
+    def get(self, record_id: str) -> ContainmentRecord | None:
+        with self.connect() as connection:
+            row = connection.execute("SELECT payload FROM containment WHERE id=?", (record_id,)).fetchone()
+        return ContainmentRecord.model_validate_json(row[0]) if row else None
+
+    def list(self) -> list[ContainmentRecord]:
+        with self.connect() as connection:
+            rows = connection.execute("SELECT payload FROM containment ORDER BY rowid DESC").fetchall()
+        return [ContainmentRecord.model_validate_json(row[0]) for row in rows]
+
+    def audit(self, record_id: str) -> list[dict]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT seq,record_id,timestamp,actor,status,detail FROM containment_audit "
+                "WHERE record_id=? ORDER BY seq", (record_id,)
+            ).fetchall()
+        names = ("seq", "record_id", "timestamp", "actor", "status", "detail")
+        return [dict(zip(names, row)) for row in rows]
+
+    @contextmanager
+    def exclusive_service(self):
+        # Separate SQLite lock database, held for the API lifespan. A second
+        # process cannot operate on this store; OS releases the lock on death.
+        # PostgreSQL replicas are serialized per operation instead, by OperationLock.
+        if is_postgres(self.database):
+            yield
+            return
+        import sqlite3
+
+        connection = sqlite3.connect(self.database + ".worker-lock", timeout=0)
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+            yield
+        finally:
+            connection.close()
+
+
+class ScaleProvider(Protocol):
+    def read(self, target: str) -> dict: ...
+    def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict: ...
+
+
+class DemoScaleProvider:
+    """Persistent simulation, never accesses any infrastructure."""
+    def __init__(self, store: ContainmentStore):
+        self.store = store
+
+    def read(self, target: str) -> dict:
+        with self.store.connect() as connection:
+            row = connection.execute("SELECT replicas,revision,marker FROM demo_targets WHERE name=?", (target,)).fetchone()
+        if row is None:
+            raise ValueError("Demo target must be demo/web")
+        return {"uid": target, "revision": str(row[1]), "replicas": row[0],
+                "marker": row[2], "ready_replicas": row[0], "annotations_present": True}
+
+    def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict:
+        with self.store.connect() as connection:
+            result = connection.execute(
+                "UPDATE demo_targets SET replicas=?,revision=revision+1,marker=? WHERE name=? AND revision=? AND replicas=?",
+                (replicas, marker, target, snapshot["revision"], snapshot["replicas"]),
             )
-        return cursor.rowcount == 1
+            if result.rowcount != 1:
+                raise Conflict("Demo state changed since preview")
+        return self.read(target)
 
 
 class KubernetesContainmentAdapter:
-    def __init__(self, kubectl: str = "kubectl"):
+    """Only typed Deployment replica patches; UID and resourceVersion CAS."""
+    def __init__(self, kubectl: str = "kubectl", context: str | None = None,
+                 namespaces: set[str] | None = None):
         self.kubectl = kubectl
+        self.context = context
+        self.namespaces = namespaces or set()
 
-    def run(
-        self, args: list[str], input_text: str | None = None, timeout: int = 30
-    ) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [self.kubectl, *args],
-            input=input_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+    def _args(self, target: str) -> list[str]:
+        validate_guardrails(target)
+        namespace, deployment = target.split("/")
+        if not self.context or namespace not in self.namespaces:
+            raise ValueError("Explicit Kubernetes context and allowed namespace required")
+        # "in-cluster" uses the pod's service account, which has no kubeconfig context.
+        selected = [] if self.context == IN_CLUSTER else ["--context", self.context]
+        return [*selected, "--namespace", namespace, "deployment", deployment]
 
-    def execute(
-        self, args: list[str], input_text: str | None = None, timeout: int = 30
-    ) -> tuple[bool, str]:
+    def run(self, args: list[str]) -> dict:
         try:
-            result = self.run(args, input_text=input_text, timeout=timeout)
-        except OSError as exc:
-            return False, f"Unable to start kubectl: {exc.strerror}"
-        except subprocess.TimeoutExpired:
-            return False, "kubectl timed out. Verify cluster state before retrying."
-        if result.returncode != 0:
-            return False, result.stderr.strip() or result.stdout.strip()
-        return True, result.stdout.strip()
-
-    def read(self, args: list[str]) -> str:
-        success, output = self.execute(args)
-        if not success:
-            raise RuntimeError(output or "kubectl read failed")
-        return output
-
-    def current_context(self) -> str | None:
-        # Reads the local kubeconfig only, so dry runs may call it without contacting a cluster.
-        try:
-            result = self.run(["config", "current-context"])
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        # A nonzero exit means no kubeconfig, for example with in-cluster credentials.
-        return result.stdout.strip() or None if result.returncode == 0 else None
+            # With this flag kubectl ignores the pod's service account and tries localhost.
+            limit = [] if self.context == IN_CLUSTER else ["--request-timeout=15s"]
+            result = subprocess.run([self.kubectl, *limit, *args],
+                                    capture_output=True, text=True, timeout=20, check=False)
+            if result.returncode:
+                logger.warning("kubectl failed: %s", result.stderr.strip()[:500])
+                raise ProviderUnavailable("Kubernetes request failed; inspect cluster access and state")
+            return json.loads(result.stdout)
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            raise ProviderUnavailable("Kubernetes request unavailable or outcome uncertain") from exc
 
     @staticmethod
-    def _context(record: ContainmentRecord) -> list[str]:
-        return ["--context", record.kube_context] if record.kube_context else []
-
-    def replicas(self, record: ContainmentRecord) -> int:
-        namespace, deployment = parse_target(record.action_type, record.target_identifier)
-        output = self.read(
-            [*self._context(record), "get", "deployment", deployment, "-n", namespace,
-             "-o", "jsonpath={.spec.replicas}"]
-        )
+    def snapshot(obj: dict) -> dict:
         try:
-            return int(output)
-        except ValueError as exc:
-            raise RuntimeError("Could not determine replica count") from exc
+            meta, spec = obj["metadata"], obj["spec"]
+            uid, revision, replicas = meta["uid"], meta["resourceVersion"], spec["replicas"]
+            if not uid or not revision or type(replicas) is not int or replicas < 0:
+                raise ValueError("Invalid deployment state")
+            annotations = meta.get("annotations") or {}
+            status = obj.get("status", {})
+            return {"uid": uid, "revision": revision, "replicas": replicas,
+                    "marker": annotations.get(MARKER), "annotations_present": "annotations" in meta and meta["annotations"] is not None,
+                    "ready_replicas": status.get("readyReplicas", 0),
+                    "observed_generation": status.get("observedGeneration"), "generation": meta.get("generation")}
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ProviderUnavailable("Incomplete Kubernetes deployment state") from exc
 
-    def scale_zero(self, record: ContainmentRecord) -> tuple[list[str], list[str], str]:
-        validate_guardrails(record.target_identifier)
-        namespace, deployment = parse_target(record.action_type, record.target_identifier)
-        previous = self.replicas(record)
-        if previous == 0:
-            raise ValueError("Deployment is already at zero replicas")
-        scale = [*self._context(record), "scale", "deployment", deployment, "-n", namespace]
-        # --current-replicas makes kubectl refuse if someone changed the deployment meanwhile.
-        return (
-            [*scale, f"--current-replicas={previous}", "--replicas=0"],
-            [*scale, "--current-replicas=0", f"--replicas={previous}"],
-            f"previous_replicas={previous}",
-        )
+    def read(self, target: str) -> dict:
+        prefix = self._args(target)
+        return self.snapshot(self.run([*prefix[:-2], "get", *prefix[-2:], "-o", "json"]))
 
-    def quarantine_namespace(self, record: ContainmentRecord) -> tuple[list[str], list[str], str]:
-        validate_guardrails(record.target_identifier)
-        namespace, _ = parse_target(record.action_type, record.target_identifier)
-        policy_name = f"opspilot-quarantine-{record.id}"
-        manifest = json.dumps(
-            {
-                "apiVersion": "networking.k8s.io/v1",
-                "kind": "NetworkPolicy",
-                "metadata": {"name": policy_name, "namespace": namespace},
-                "spec": {
-                    "podSelector": {},
-                    "policyTypes": ["Ingress", "Egress"],
-                    "ingress": [],
-                    "egress": [],
-                },
-            }
-        )
-        context = self._context(record)
-        return (
-            [*context, "apply", "-f", "-"],
-            [*context, "delete", "networkpolicy", policy_name, "-n", namespace,
-             "--ignore-not-found"],
-            manifest,
-        )
-
-    def plan(self, record: ContainmentRecord) -> dict:
-        """Build the commands from current cluster state. Raises RuntimeError or ValueError."""
-        if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
-            execute, rollback, evidence = self.scale_zero(record)
-            return {
-                "execute_args": execute,
-                "rollback_args": rollback,
-                "evidence": evidence,
-                "previous_replicas": int(evidence.partition("=")[2]),
-            }
-        execute, rollback, manifest = self.quarantine_namespace(record)
-        return {"execute_args": execute, "execute_input": manifest, "rollback_args": rollback}
-
-    def affected_pods(self, record: ContainmentRecord) -> int:
-        if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
-            return self.replicas(record)
-        namespace, _ = parse_target(record.action_type, record.target_identifier)
-        names = self.read([*self._context(record), "get", "pods", "-n", namespace, "-o", "name"])
-        return len(names.splitlines())
-
-    def in_force(self, record: ContainmentRecord) -> bool:
-        """Read the cluster to see whether containment is present. Raises RuntimeError."""
-        if record.action_type == ContainmentActionType.K8S_SCALE_ZERO:
-            return self.replicas(record) == 0
-        namespace, _ = parse_target(record.action_type, record.target_identifier)
-        return bool(
-            self.read(
-                [*self._context(record), "get", "networkpolicy",
-                 f"opspilot-quarantine-{record.id}", "-n", namespace,
-                 "--ignore-not-found", "-o", "name"]
-            )
-        )
-
-    def wait_ready(self, record: ContainmentRecord) -> tuple[bool, str]:
-        namespace, deployment = parse_target(record.action_type, record.target_identifier)
-        return self.execute(
-            [*self._context(record), "rollout", "status", f"deployment/{deployment}",
-             "-n", namespace, "--timeout=110s"],
-            timeout=120,
-        )
-
-    def apply(self, record: ContainmentRecord) -> None:
-        """Run the plan and set status from observed cluster state, not the exit code alone."""
-        payload = record.rollback_payload
-        _, output = self.execute(payload["execute_args"], payload.get("execute_input"))
-        try:
-            contained = self.in_force(record)
-        except RuntimeError as exc:
-            # The change may have landed, so keep the deadline and let rollback run.
-            record.status = ContainmentStatus.FAILED
-            record.execution_output = f"{output}\nOutcome unknown: {exc}".strip()
-            return
-        if contained:
-            record.status = ContainmentStatus.EXECUTED
-            note = "Verified: containment is present in the cluster."
-            if record.action_type == ContainmentActionType.K8S_QUARANTINE_NAMESPACE:
-                note += " Traffic is blocked only if the cluster network plugin enforces NetworkPolicy."
+    def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict:
+        prefix = self._args(target)
+        patch = [
+            {"op": "test", "path": "/metadata/uid", "value": snapshot["uid"]},
+            {"op": "test", "path": "/metadata/resourceVersion", "value": snapshot["revision"]},
+            {"op": "test", "path": "/spec/replicas", "value": snapshot["replicas"]},
+            {"op": "replace", "path": "/spec/replicas", "value": replicas},
+        ]
+        if marker is None:
+            if snapshot["marker"] is not None:
+                patch.append({"op": "remove", "path": MARKER_PATH})
+        elif not snapshot["annotations_present"]:
+            patch.append({"op": "add", "path": "/metadata/annotations", "value": {MARKER: marker}})
         else:
-            record.status = ContainmentStatus.FAILED
-            record.executed_at = record.rollback_due_at = None
-            note = "Containment is not present in the cluster."
-        record.execution_output = f"{output}\n{note}".strip()
+            patch.append({"op": "add", "path": MARKER_PATH, "value": marker})
+        return self.snapshot(self.run([*prefix[:-2], "patch", *prefix[-2:], "--type=json",
+                                       "-p", json.dumps(patch), "-o", "json"]))
 
-    def restore(self, record: ContainmentRecord) -> tuple[bool, str]:
-        """Undo containment and verify it. Safe to repeat."""
-        payload = record.rollback_payload
-        args = payload.get("rollback_args", [])
-        if record.dry_run or not args:
-            return True, "no infrastructure command was run"
-        try:
-            if record.action_type == ContainmentActionType.K8S_QUARANTINE_NAMESPACE:
-                success, output = self.execute(args)
-                if success and self.in_force(record):
-                    return False, "NetworkPolicy is still present"
-                return success, f"{output}\nVerified: NetworkPolicy is absent." if success else output
-            previous = payload.get("previous_replicas")
-            if previous is None:  # Record written before verification existed.
-                success, output = self.execute(args)
-                return success, f"{output}\nRecovery was not verified." if success else output
-            if not payload.get("restored"):
-                current = self.replicas(record)
-                if current == 0:
-                    success, output = self.execute(args)
-                    # Another API replica may have restored it between the read and the command.
-                    if not success and self.replicas(record) != previous:
-                        return False, output
-                elif current != previous:
-                    return False, (
-                        f"Deployment has {current} replicas, changed outside OpsPilot. "
-                        f"Expected 0 or {previous}. Left unchanged."
-                    )
-                # An autoscaler may move the count from here, so a retry only checks readiness.
-                payload["restored"] = True
-            ready, output = self.wait_ready(record)
-            if not ready:
-                return False, f"Replicas restored to {previous} but not ready: {output}"
-            return True, f"Verified: {previous} replicas restored and rollout is ready."
-        except (RuntimeError, ValueError) as exc:
-            return False, str(exc)
+
+ACTIVE = {ContainmentStatus.EXECUTING, ContainmentStatus.EXECUTED, ContainmentStatus.ROLLING_BACK,
+          ContainmentStatus.ROLLBACK_PENDING, ContainmentStatus.NEEDS_ATTENTION}
+
+
+class ReversibleActions:
+    """Transitions are serialized; durable intent precedes I/O."""
+    def __init__(self, store: ContainmentStore):
+        self.store = store
+        self.lock = OperationLock(store.database)
+
+    def live_enabled(self) -> bool:
+        return os.getenv("OPSPILOT_ENABLE_LIVE") == "true" and auth_store(self.store.database).required()
+
+    def provider(self, record: ContainmentRecord) -> ScaleProvider:
+        if record.action_type == ContainmentActionType.DEMO_SCALE:
+            return DemoScaleProvider(self.store)
+        context = os.getenv("OPSPILOT_KUBE_CONTEXT")
+        namespaces = set(filter(None, (x.strip() for x in os.getenv("OPSPILOT_KUBE_NAMESPACES", "").split(","))))
+        if record.plan_digest and record.rollback_payload.get("context") != context:
+            raise Conflict("Kubernetes context changed since approval")
+        return KubernetesContainmentAdapter(os.getenv("OPSPILOT_KUBECTL", "kubectl"), context, namespaces)
+
+    def prepare(self, record: ContainmentRecord):
+        validate_guardrails(record.target_identifier)
+        if record.action_type == ContainmentActionType.K8S_QUARANTINE_NAMESPACE:
+            raise ValueError("Namespace quarantine disabled: NetworkPolicies cannot guarantee isolation")
+        if record.action_type == ContainmentActionType.K8S_SCALE_ZERO and record.replicas != 0:
+            raise ValueError("k8s_scale_zero only accepts replicas=0")
+        with self.lock():
+            if record.action_type != ContainmentActionType.DEMO_SCALE and not record.dry_run:
+                if not self.live_enabled():
+                    raise ValueError("Live Kubernetes changes require explicit opt-in and authentication")
+            # A no-cluster dry-run makes no claims about real previous state.
+            if record.dry_run and record.action_type != ContainmentActionType.DEMO_SCALE:
+                record.rollback_payload = {"mode": "preview_only", "before": None, "after": record.replicas,
+                                           "note": "No cluster queried; no mutation or rollback will execute"}
+            else:
+                before = self.provider(record).read(record.target_identifier)
+                if before["replicas"] == record.replicas:
+                    raise ValueError("Target already has requested replica count")
+                if before["marker"] is not None:
+                    previous = self.store.get(before["marker"])
+                    if not previous or previous.status != ContainmentStatus.KEPT:
+                        raise Conflict("Target has an existing OpsPilot action marker")
+                record.rollback_payload = {
+                    "version": 1, "mode": "simulation" if record.action_type == ContainmentActionType.DEMO_SCALE else "kubernetes",
+                    "context": None if record.action_type == ContainmentActionType.DEMO_SCALE else os.getenv("OPSPILOT_KUBE_CONTEXT"),
+                    "before": before, "after": record.replicas,
+                    "rollback": {"replicas": before["replicas"], "marker": before["marker"]},
+                    "warning": "Restores desired replica count, not application data or health",
+                }
+            record.plan_digest = digest(record)
+            return self.store.create(record)
+
+    def get(self, record_id: str):
+        record = self.store.get(record_id)
+        if record is None:
+            raise KeyError(record_id)
+        return record
+
+    def approve(self, record_id: str, actor: str, plan_digest: str):
+        with self.lock():
+            record = self.get(record_id)
+            if record.status != ContainmentStatus.PENDING_APPROVAL or not record.plan_digest:
+                raise Conflict("Only newly prepared pending actions may be approved")
+            if plan_digest != record.plan_digest or digest(record) != record.plan_digest:
+                raise Conflict("Approval must match the exact prepared plan digest")
+            if utcnow() > record.created_at + timedelta(minutes=30):
+                raise Conflict("Plan expired; create a fresh proposal")
+            record.approved_by = actor
+            if record.dry_run:
+                record.status = ContainmentStatus.SIMULATED
+                record.execution_output = "DRY-RUN: no resource changed"
+                return self.store.save(record, actor, "Dry run acknowledged")
+            if record.action_type != ContainmentActionType.DEMO_SCALE and not self.live_enabled():
+                raise Conflict("Live execution disabled")
+            plan = record.rollback_payload
+            for other in self.store.list():
+                if other.id != record.id and other.status in ACTIVE and (
+                    other.target_identifier == record.target_identifier
+                    and other.rollback_payload.get("mode") == plan.get("mode")
+                    and other.rollback_payload.get("context") == plan.get("context")
+                ):
+                    raise Conflict("An active action already owns this target")
+            provider = self.provider(record)
+            current = provider.read(record.target_identifier)
+            before = plan["before"]
+            if any(current[k] != before[k] for k in ("uid", "revision", "replicas", "marker")):
+                raise Conflict("Target changed since preview; create a fresh proposal")
+            record.status = ContainmentStatus.EXECUTING
+            record.executed_at = utcnow()
+            record.rollback_due_at = record.executed_at + timedelta(minutes=record.ttl_minutes)
+            self.store.save(record, actor, "Approved exact plan; execution intent persisted")
+            try:
+                observed = provider.change(record.target_identifier, before, plan["after"], record.id)
+                if not self.owned(record, observed):
+                    raise ProviderUnavailable("Applied state not verified")
+                record.status = ContainmentStatus.EXECUTED
+                record.applied_state = observed
+                record.execution_output = f"Desired replicas: {observed['replicas']}; ready replicas: {observed['ready_replicas']} (health not guaranteed)"
+            except (ProviderUnavailable, Conflict, ValueError, *errors()) as exc:
+                record.status = ContainmentStatus.ROLLBACK_PENDING
+                record.rollback_due_at = utcnow()
+                record.execution_output = f"Execution uncertain: {exc}"
+            return self.store.save(record, actor, record.execution_output)
+
+    @staticmethod
+    def owned(record: ContainmentRecord, observed: dict) -> bool:
+        plan = record.rollback_payload
+        return (observed["uid"] == plan["before"]["uid"] and observed["marker"] == record.id
+                and observed["replicas"] == plan["after"])
+
+    def rollback(self, record_id: str, actor: str, *, now: datetime | None = None):
+        with self.lock():
+            record = self.get(record_id)
+            if record.status not in ACTIVE:
+                raise Conflict("Action is not eligible for rollback")
+            if not record.plan_digest or record.dry_run or record.rollback_payload.get("version") != 1:
+                record.status = ContainmentStatus.NEEDS_ATTENTION
+                return self.store.save(record, actor, "Legacy or unverifiable action: manual recovery required")
+            plan = record.rollback_payload
+            previous_attempt = record.rollback_write_started
+            record.status = ContainmentStatus.ROLLING_BACK
+            record.rollback_attempts += 1
+            self.store.save(record, actor, "Rollback intent persisted")
+            try:
+                provider = self.provider(record)
+                observed = provider.read(record.target_identifier)
+                before = plan["before"]
+                if previous_attempt and all(observed[k] == before[k] for k in ("uid", "replicas", "marker")):
+                    # A previous rollback may have completed before the process
+                    # died. Verify the desired fields without applying it twice.
+                    restored = observed
+                else:
+                    if not self.owned(record, observed):
+                        raise Conflict("Target identity, ownership or replica count changed; inspect manually")
+                    if record.applied_state:
+                        # Kubernetes resourceVersion changes for status updates;
+                        # generation instead detects spec drift including ABA.
+                        guard = "generation" if plan["mode"] == "kubernetes" else "revision"
+                        if observed.get(guard) != record.applied_state.get(guard):
+                            raise Conflict("Target changed after execution; inspect manually")
+                    record.rollback_write_started = True
+                    self.store.save(record, actor, "Verified rollback write intent persisted")
+                    restored = provider.change(record.target_identifier, observed, before["replicas"], before["marker"])
+                    if any(restored[k] != before[k] for k in ("uid", "replicas", "marker")):
+                        raise Conflict("Rollback state could not be verified")
+                record.restored_state = restored
+                record.status = ContainmentStatus.ROLLED_BACK
+                record.execution_output = f"Restored desired replicas: {restored['replicas']}; ready replicas: {restored['ready_replicas']} (health not guaranteed)"
+                record.retry_at = None
+            except (Conflict, ValueError) as exc:
+                record.status = ContainmentStatus.NEEDS_ATTENTION
+                record.execution_output = str(exc)
+            except (ProviderUnavailable, *errors()) as exc:
+                record.status = ContainmentStatus.ROLLBACK_PENDING if record.rollback_attempts < 10 else ContainmentStatus.NEEDS_ATTENTION
+                record.retry_at = (now or utcnow()) + timedelta(seconds=min(300, 2 ** record.rollback_attempts))
+                record.execution_output = f"Rollback not verified: {exc}"
+            return self.store.save(record, actor, record.execution_output)
+
+    def decide(self, record_id: str, actor: str, decision: str, minutes: int = 0):
+        with self.lock():
+            record = self.get(record_id)
+            if decision == "reject":
+                if record.status != ContainmentStatus.PENDING_APPROVAL:
+                    raise Conflict("Only pending actions can be rejected")
+                record.status = ContainmentStatus.REJECTED
+            else:
+                if record.status != ContainmentStatus.EXECUTED or not record.rollback_due_at or utcnow() >= record.rollback_due_at:
+                    raise Conflict("Only active unexpired actions can be kept or extended")
+                observed = self.provider(record).read(record.target_identifier)
+                guard = "generation" if record.rollback_payload.get("mode") == "kubernetes" else "revision"
+                if not self.owned(record, observed) or (
+                    record.applied_state and observed.get(guard) != record.applied_state.get(guard)
+                ):
+                    raise Conflict("Target changed; cannot keep or extend")
+                if decision == "keep":
+                    record.status = ContainmentStatus.KEPT
+                    record.rollback_due_at = None
+                elif decision == "extend":
+                    due = record.rollback_due_at + timedelta(minutes=minutes)
+                    if due > record.executed_at + timedelta(hours=24):
+                        raise Conflict("Total lease cannot exceed 24 hours")
+                    record.rollback_due_at = due
+                else:
+                    raise ValueError("Unknown decision")
+            return self.store.save(record, actor, f"Human decision: {decision}" + (f" by {minutes} minutes" if minutes else ""))
+
+    def observe(self, record_id: str) -> dict:
+        with self.lock():
+            record = self.get(record_id)
+            if record.rollback_payload.get("version") != 1:
+                raise ValueError("No observable provider for this legacy or preview-only action")
+            observed = self.provider(record).read(record.target_identifier)
+            expected = (record.rollback_payload["before"]["replicas"]
+                        if record.status in {ContainmentStatus.PENDING_APPROVAL, ContainmentStatus.REJECTED,
+                                             ContainmentStatus.SIMULATED, ContainmentStatus.ROLLED_BACK,
+                                             ContainmentStatus.ROLLBACK_PENDING, ContainmentStatus.ROLLING_BACK}
+                        else record.rollback_payload["after"])
+            matches = (observed["uid"] == record.rollback_payload["before"]["uid"]
+                       and observed["replicas"] == expected)
+            converged = matches and observed["ready_replicas"] == expected
+            if record.rollback_payload["mode"] == "kubernetes":
+                converged = converged and observed["generation"] == observed["observed_generation"]
+            return {"target": record.target_identifier, "observed": observed,
+                    "expected_replicas": expected, "desired_state_matches": matches,
+                    "replicas_ready": converged,
+                    "warning": "Replica readiness is not end-to-end application health"}
+
+    def sweep(self, now: datetime | None = None) -> list[ContainmentRecord]:
+        now = now or utcnow()
+        results = []
+        with self.lock():
+            for record in self.store.list():
+                # A persisted in-flight state means previous I/O may have
+                # succeeded. Recover conservatively rather than reapply.
+                due = record.status in {ContainmentStatus.EXECUTING, ContainmentStatus.ROLLING_BACK}
+                due |= record.status == ContainmentStatus.EXECUTED and not record.plan_digest
+                due |= (record.status == ContainmentStatus.EXECUTED and record.rollback_due_at is not None and record.rollback_due_at <= now)
+                due |= (record.status == ContainmentStatus.ROLLBACK_PENDING and (record.retry_at is None or record.retry_at <= now))
+                if due:
+                    results.append(self.rollback(record.id, "expiry-worker", now=now))
+        return results

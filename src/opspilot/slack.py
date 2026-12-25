@@ -29,31 +29,33 @@ def approvers() -> dict[str, str]:
     return {user.strip(): name.strip() for user, _, name in pairs if user.strip() and name.strip()}
 
 
-def _button(text: str, action: str, record_id: str, style: str | None = None) -> dict:
+def _button(text: str, action: str, value: str, style: str | None = None) -> dict:
     button = {
         "type": "button",
         "text": {"type": "plain_text", "text": text},
         "action_id": action,
-        "value": record_id,
+        "value": value,
     }
     if style:
         button["style"] = style
-    if action == "approve_live":
+    if action == "approve":
         button["confirm"] = {
-            "title": {"type": "plain_text", "text": "Change the cluster?"},
+            "title": {"type": "plain_text", "text": "Approve this plan?"},
             "text": {"type": "plain_text", "text": "This runs now and rolls back at the deadline."},
-            "confirm": {"type": "plain_text", "text": "Approve live"},
+            "confirm": {"type": "plain_text", "text": "Approve"},
             "deny": {"type": "plain_text", "text": "Cancel"},
         }
     return button
 
 
 def describe(record, event: str, actor: str) -> str:
+    plan = record.rollback_payload
+    before = (plan.get("before") or {}).get("replicas", "unknown")
+    mode = "dry run" if record.dry_run else plan.get("mode", "legacy")
     lines = [
-        f"Containment {event} by {actor}: {record.status.value}",
-        f"{record.action_type.value} on {record.target_identifier}",
-        f"Cluster: {record.kube_context or 'default credentials'}",
-        f"Mode: {'dry run' if record.dry_run else 'LIVE'}, rollback after {record.ttl_minutes} minutes",
+        f"{event.capitalize()} by {actor}: {record.status.value}",
+        f"{record.target_identifier}: {before} to {record.replicas} replicas",
+        f"Mode: {mode}, cluster: {plan.get('context') or 'none'}, rollback after {record.ttl_minutes} minutes",
     ]
     if event == "propose":
         lines.append(f"Reason: {record.justification[:500]}")
@@ -71,12 +73,11 @@ def notify(record, event: str, actor: str) -> None:
     text = describe(record, event, actor)
     blocks = [{"type": "section", "text": {"type": "plain_text", "text": text}}]
     if event == "propose" and os.getenv("OPSPILOT_SLACK_SIGNING_SECRET"):
-        buttons = [_button("Approve live", "approve_live", record.id, "danger")]
-        if record.dry_run:
-            buttons.append(_button("Approve dry run", "approve_dry_run", record.id))
-        buttons.append(_button("Reject", "reject", record.id))
+        # The digest ties the button to the plan in this message.
+        value = f"{record.id}:{record.plan_digest}"
+        buttons = [_button("Approve", "approve", value, "danger"), _button("Reject", "reject", value)]
         blocks.append({"type": "actions", "elements": buttons})
-    body = {"text": f"OpsPilot containment {event}", "blocks": blocks}
+    body = {"text": f"OpsPilot action: {event}", "blocks": blocks}
     threading.Thread(target=post, args=(url, body), daemon=True).start()
 
 
@@ -89,7 +90,7 @@ def verified(body: bytes, timestamp: str, signature: str) -> bool:
 
 
 def parse_action(body: bytes) -> tuple[str, str, str, str]:
-    """Return (Slack user ID, action, containment ID, reply URL). Raises ValueError."""
+    """Return (Slack user ID, action, button value, reply URL). Raises ValueError."""
     try:
         payload = json.loads(parse_qs(body.decode())["payload"][0])
         action = payload["actions"][0]

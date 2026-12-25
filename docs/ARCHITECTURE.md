@@ -1,58 +1,32 @@
 # Architecture
 
-OpsPilot is a self-hosted application for one organization.
+OpsPilot is a self-hosted service for one organization. No AI provider is required.
 
 ```text
-Agent / MCP skill / existing organization MCP servers
-          |
-          v
-      FastAPI
-          |
-          v
-  Normalized evidence + audit store (SQLite or PostgreSQL)
-          |
-          v
- Correlation + report engine
-          |
-     +----+----+
-     |         |
-   CLI      React UI
+ Agent / CLI / MCP       Human operator / CLI / dashboard
+          |                           |
+          +------ FastAPI + keys -----+
+                         |
+             ReversibleActions service
+                         |
+              serialized transitions
+              /           |          \
+        evidence      SQLite       provider
+         ledger       journal       /    \
+                    + audit       demo  Kubernetes
+                         |
+                 lifespan expiry worker
 ```
 
-## Design principles
-- Core incident capture and reporting must work without an AI provider.
-- Correlation is transparent and based on timestamps and explicit metadata.
-- Reports distinguish recorded facts from hypotheses.
-- Integrations should be adapters, not hard dependencies.
-- Sensitive operational data should remain under operator control.
+## Lifecycle
+An evidence-linked typed proposal snapshots resource identity and prior state. The digest binds the exact plan to approval. An execution intent, actor and deadline are stored atomically with the audit entry **before** provider I/O. A provider compares resource identity and version and changes only supported fields. The response and configuration status are recorded; a separate state check reports observed replica readiness.
 
-## Deployment
+The worker scans persistent leases and in-flight actions on startup and periodically. It serializes with human operations, never blindly repeats an uncertain mutation, checks ownership and drift before compensation, and records retries or manual-attention outcomes. With SQLite, a lock held for the lifespan prevents two service processes working on the same database. With PostgreSQL, an advisory lock serializes each operation across replicas. This is not a distributed transaction.
 
-One process serves the API, the dashboard and the rollback worker. SQLite supports a single
-process. PostgreSQL supports several: every status change is a compare-and-set in the database,
-and rollback is safe to repeat, so replicas do not need leader election.
+The demo adapter provides durable, deterministic simulated replica changes. The live adapter uses explicit Kubernetes context, namespace allowlist and fixed JSON Patch operations. An annotation identifies the action; rollback restores the old replica count and original marker. A kept action leaves a historical marker that a subsequent approved change may replace. Namespace quarantine is disabled because NetworkPolicy cannot guarantee isolation.
 
-## Current limitations
-There is no multi-tenancy, evidence retention policy or PostgreSQL migration from SQLite.
-Slack messages are sent once. Put the API behind TLS.
+## Evidence
+Existing agents and scanners can send incidents, evidence and findings; normalization, deduplication, heuristic redaction, claims and report generation are retained. Read integrations are operator-configured and must be trusted.
 
-## Agent orchestration flow
-
-```text
-Visible MCP tools
-      |
-      v
-Organization discovery -> capability profile -> source routing
-      |
-      v
-Read-only evidence collection -> normalization -> redaction -> dedupe
-      |
-      v
-Incident timeline -> hypotheses/claims -> approval-gated actions
-      |
-      v
-Audit log + deterministic report
-```
-
-Fallback HTTP/CLI adapters are optional. Official organization MCP servers remain
-preferred. The agent must never mutate external systems without explicit approval.
+## Boundaries
+Keep agent and approver credentials separate. Named tokens and single sign-on record who acted; the shared approver key does not verify the name typed with it. Do not give an agent direct access to the database, kubeconfig or approval credentials. The audit log is not tamper-resistant. There is no multi-tenancy: every signed-in user can read every record. Put the API behind TLS. See [operator guide](REVERSIBLE_ACTIONS.md) for recovery and safety limits.

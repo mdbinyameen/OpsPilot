@@ -234,9 +234,11 @@ def propose_containment_action(
     target_identifier: str,
     evidence_ids: list[str],
     justification: str,
-    ttl_minutes: int = 60,
+    ttl_minutes: int = 15,
+    replicas: int = 0,
+    dry_run: bool = True,
 ) -> dict:
-    """Propose Kubernetes containment. This never executes or approves containment."""
+    """Prepare a typed reversible action; dry_run=False requests a real plan, not approval. Never approves or executes."""
     return _request(
         "POST",
         "/containment/propose",
@@ -248,9 +250,21 @@ def propose_containment_action(
             "evidence_ids": evidence_ids,
             "justification": justification,
             "ttl_minutes": ttl_minutes,
-            "dry_run": True,
+            "replicas": replicas,
+            "dry_run": dry_run,
         },
     )
+
+
+@mcp.tool()
+def get_containment_action(containment_id: str) -> dict:
+    """Read the immutable plan and current action state."""
+    return _request("GET", f"/containment/{containment_id}")
+
+
+@mcp.tool()
+def list_containment_actions() -> list[dict]:
+    return _request("GET", "/containment")
 
 
 @mcp.tool()

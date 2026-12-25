@@ -657,3 +657,10 @@ fieldset {
     padding-block: 12px;
   }
 }
+.entry .line {
+  flex-wrap: wrap;
+}
+.entry pre {
+  overflow: auto;
+  font-size: 12px;
+}

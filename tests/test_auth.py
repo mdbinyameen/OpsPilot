@@ -45,8 +45,8 @@ def propose(client, headers):
                 json={"source": "x", "service": "web", "message": "m"})
     evidence = client.get(f"/incidents/{incident}/evidence", headers=headers).json()[0]
     return client.post("/containment/propose", headers=headers, json={
-        "incident_id": incident, "asset_id": "web", "action_type": "k8s_scale_zero",
-        "target_identifier": "staging/web", "evidence_ids": [evidence["fingerprint"]],
+        "incident_id": incident, "asset_id": "web", "action_type": "demo_scale", "dry_run": False,
+        "target_identifier": "demo/web", "evidence_ids": [evidence["fingerprint"]],
         "justification": "isolate"}).json()
 
 
@@ -60,12 +60,15 @@ def test_roles_and_recorded_identity(client, token):
     record = propose(client, agent)
     assert record["proposed_by"] == "agent"
     path = f"/containment/{record['id']}/approve"
-    assert client.post(path, json={}, headers=agent).status_code == 403
-    approved = client.post(path, json={"approver": "someone else"}, headers=lead).json()
+    plan = {"plan_digest": record["plan_digest"]}
+    assert client.post(path, json=plan, headers=agent).status_code == 403
+    approved = client.post(path, json={**plan, "approver": "someone else"}, headers=lead).json()
     assert approved["approved_by"] == "lead"
 
+    assert client.post(f"/containment/{record['id']}/rollback", headers=lead).json()["status"] == "rolled_back"
+
     own = propose(client, lead)
-    assert client.post(f"/containment/{own['id']}/approve", json={}, headers=lead).status_code == 403
+    assert client.post(f"/containment/{own['id']}/approve", json={"plan_digest": own["plan_digest"]}, headers=lead).status_code == 403
 
 
 def test_expired_and_revoked_tokens(client, token):

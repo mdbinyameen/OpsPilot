@@ -5,19 +5,10 @@ metadata:
   name: {{ $.Release.Name }}-containment
   namespace: {{ . }}
 rules:
+  # Patch covers the whole Deployment. OpsPilot itself changes only replicas and its marker.
   - apiGroups: [apps]
     resources: [deployments]
-    verbs: [get, list, watch]
-  - apiGroups: [apps]
-    resources: [deployments/scale]
-    verbs: [get, patch, update]
-  - apiGroups: [networking.k8s.io]
-    resources: [networkpolicies]
-    verbs: [get, create, patch, delete]
-  # Counting affected pods for blast-radius policies.
-  - apiGroups: [""]
-    resources: [pods]
-    verbs: [list]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

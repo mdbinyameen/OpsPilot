@@ -9,12 +9,14 @@ export async function request<T>(
   body?: unknown,
   method = body ? "POST" : "GET",
   timeout = 15000,
+  headers: Record<string, string> = {},
 ): Promise<T> {
   const response = await fetch(api + path, {
     method,
     headers: {
       ...(key ? { "X-API-Key": key } : {}),
       ...(body ? { "Content-Type": "application/json" } : {}),
+      ...headers,
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeout),

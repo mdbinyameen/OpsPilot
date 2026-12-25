@@ -81,6 +81,14 @@ spec:
           env:
             - name: HOME
               value: /tmp
+            {{- with .Values.containment.namespaces }}
+            - name: OPSPILOT_ENABLE_LIVE
+              value: "true"
+            - name: OPSPILOT_KUBE_CONTEXT
+              value: in-cluster
+            - name: OPSPILOT_KUBE_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- if .Values.policies }}
             - name: OPSPILOT_POLICY_DIR
               value: /etc/opspilot/policies

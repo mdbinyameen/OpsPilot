@@ -2,9 +2,10 @@
 
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from pathlib import Path
+from threading import RLock
 
 
 def is_postgres(database) -> bool:
@@ -41,6 +42,45 @@ CREATE OR REPLACE FUNCTION json_each(doc text, path text) RETURNS TABLE(value te
 LANGUAGE sql IMMUTABLE AS $$ SELECT item::text FROM jsonb_path_query(doc::jsonb, path::jsonpath) list,
 jsonb_array_elements(list) item $$;
 """
+
+def errors() -> tuple[type[Exception], ...]:
+    """Database exceptions for the drivers that are installed."""
+    try:
+        import psycopg
+    except ImportError:
+        return (sqlite3.Error,)
+    return sqlite3.Error, psycopg.Error
+
+
+def table_exists(connection, name: str) -> bool:
+    if isinstance(connection, _Postgres):
+        return connection.execute("SELECT to_regclass(?)", (name,)).fetchone()[0] is not None
+    query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?"
+    return connection.execute(query, (name,)).fetchone() is not None
+
+
+class OperationLock:
+    """Serialize infrastructure changes across threads, and across replicas on PostgreSQL."""
+
+    def __init__(self, database: str):
+        self._database = database
+        self._threads = RLock()
+        self._depth = 0
+
+    @contextmanager
+    def __call__(self):
+        with self._threads:
+            outermost = self._depth == 0 and is_postgres(self._database)
+            with _pool(self._database).connection() if outermost else nullcontext() as connection:
+                if connection:
+                    connection.execute("SELECT pg_advisory_xact_lock(7263302)")
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+
+
 _SCHEMA_LOCK = "SELECT pg_advisory_xact_lock(7263301)"
 
 
@@ -67,7 +107,7 @@ class _Postgres:
             self.connection.execute(_SCHEMA_LOCK)
             sql = re.sub(r"INTEGER PRIMARY KEY( AUTOINCREMENT)?", "BIGSERIAL PRIMARY KEY", sql)
             # Stand in for SQLite's implicit insertion-order column.
-            sql = re.sub(r"(CREATE TABLE IF NOT EXISTS \w+ \()", r"\1rowid BIGSERIAL, ", sql)
+            sql = re.sub(r"(CREATE TABLE (?:IF NOT EXISTS )?\w+ \()", r"\1rowid BIGSERIAL, ", sql)
         # jsonb rejects an escaped NUL, which would make the row unreadable to json_extract.
         params = [p.replace("\\u0000", "\\ufffd") if isinstance(p, str) else p for p in params]
         return self.connection.execute(sql.replace("?", "%s"), params or None)

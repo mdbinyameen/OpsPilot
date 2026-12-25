@@ -17,6 +17,7 @@ import {
 import "@fontsource-variable/inter/index.css";
 import { api, date, Incident, Me, message, request, useData } from "./api";
 import { Investigation } from "./Investigation";
+import { Actions } from "./Actions";
 import { Inventory } from "./Inventory";
 import { SignIn } from "./SignIn";
 
@@ -24,7 +25,7 @@ const sections = [
   "Environment",
   "Incidents",
   "Security inventory",
-  "Containment",
+  "Reversible actions",
 ];
 const icons = [Network, Radio, Layers, ShieldCheck];
 const severities = ["critical", "high", "medium", "low"];
@@ -117,13 +118,12 @@ export default function App() {
         <article>
           {page === 0 ? (
             <Environment revision={revision} />
-          ) : page !== 1 ? (
-            <Inventory
-              key={page}
-              containment={page === 3}
+          ) : page === 2 ? (
+            <Inventory revision={revision} />
+          ) : page === 3 ? (
+            <Actions
               revision={revision}
-              refresh={refresh}
-              approver={me?.role === "approver"}
+              me={me}
               open={(id) => {
                 setPage(1);
                 open(id);

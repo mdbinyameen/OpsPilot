@@ -1,57 +1,23 @@
-# Phases 5 to 8 — Installation, identity, policies and scale
+# v0.3.0 — Team installation, identity, policies and scale
+
+Merges the released v0.2.0 reversible-action lifecycle with environment discovery, monitoring and the
+redesigned dashboard. The v0.2.0 lifecycle is the only execution engine.
 
 ## Files changed
 
-- **Installation:** `Dockerfile` (dashboard, kubectl, non-root), `charts/opspilot`, `.github/workflows/release.yml` and `ci.yml`, `src/opspilot/demo.py` (moved from `scripts/`), `pyproject.toml` 0.2.0.
-- **Identity:** `src/opspilot/auth.py`, `web/src/SignIn.tsx` and approval controls in `Inventory.tsx`. MCP audit and security reads now go through the API instead of a local database file.
-- **Policies:** `src/opspilot/policy.py` rewritten and enforced at proposal and approval.
-- **Scale:** `src/opspilot/db.py` (SQLite and PostgreSQL), `slack.py`, `/metrics`, `/ready`, `opspilot backup`. Incident edits are now transactional.
+- **Identity:** `src/opspilot/auth.py`, `web/src/SignIn.tsx`, `web/src/Actions.tsx`. MCP audit and security reads go through the API.
+- **Policies:** `src/opspilot/policy.py`, enforced at proposal and approval.
+- **Scale:** `src/opspilot/db.py` (SQLite and PostgreSQL), `slack.py`, `/metrics`, `/ready`, `opspilot backup`. Incident edits are transactional.
+- **Installation:** `Dockerfile`, `charts/opspilot`, `.github/workflows/`.
 
 ## Verification
 
-- 79 pytest tests passed on Python 3.15. Before the last fix and its test, 78 passed on 3.10 and 3.12. The control-plane and identity suites also passed on PostgreSQL 17. Ruff and the web build passed.
-- In a disposable kind cluster, rendered chart manifests ran two replicas on PostgreSQL with the chart's own RBAC. Chromium signed in, approved a live action and signed out. Policies and RBAC blocked out-of-scope targets. The worker restored 3 of 3 replicas.
-- That run found two defects, both fixed: a crash on Python before 3.14, and a false `rollback_failed` when two replicas raced.
-- Single sign-on was tested against a local provider with real signatures.
+See the v0.3.0 release notes for results. Database-backed suites run on SQLite and PostgreSQL in CI.
 
 ## Not verified
 
-- No real identity provider, Slack workspace, ingress or cloud cluster. No NetworkPolicy traffic enforcement.
-- `helm install` itself was not run. The chart was linted, rendered and applied with kubectl.
-- The release workflow has never run. PyPI needs a trusted publisher and an available package name.
-
-## Upgrade notes
-
-- Change ownership of existing container volumes once. See Docker in the README.
-- `PolicyEngine` is replaced by `load_policies` and `violations`. `scripts/demo_security.py` is now `opspilot-demo`.
-
----
-
-# Phase 4 — Reliable containment and safe defaults
-
-## Files changed
-
-- `src/opspilot/containment.py` validates targets, pins the kubectl context, verifies execution and rollback against the cluster, and adds atomic status changes. It replaces three checks that always returned true.
-- `src/opspilot/api.py` runs a rollback worker, retries failed rollbacks, audits containment, adds rejection and narrows the default browser origins.
-- `src/opspilot/cli.py` shows the target, cluster and mode before approval, adds `contain-reject` and refuses a public listener without an API key.
-- `Dockerfile` and `docker-compose.yml` fail to start without keys.
-- `tests/test_control_plane.py`, `tests/test_api.py`, README and `.env.example` cover the new behavior.
-
-## Verification
-
-- 55 pytest tests passed with one upstream Starlette HTTPX deprecation warning. Ruff passed.
-- A disposable kind cluster (Kubernetes 1.37) ran the real API and kubectl. The worker restored 3 of 3 replicas after the deadline while the kubeconfig pointed elsewhere. Quarantine was created and removed. An outside replica change was left alone. Two concurrent approvals returned 200 and 409. A flag-shaped target was rejected.
-- The deadline was moved in the database to avoid waiting for the five-minute minimum TTL.
-- The built image refused to start without a key and returned 401 to an unauthenticated request with one. Compose refused missing keys.
-
-## Upgrade notes
-
-- Compose and container deployments must set keys. Dashboards on other origins must be listed in `OPSPILOT_CORS_ORIGINS`.
-- A failed rollback now has status `rollback_failed` instead of `failed`.
-
-## Limitations and readiness
-
-Ready for a pilot on a test cluster. NetworkPolicy traffic enforcement was not tested. Approver names are self-reported behind one shared key. The policy engine is still not connected to approval, and its blast-radius rule always fails because its resource lookup does not exist. The image has no kubectl or dashboard, and runs as root. SQLite supports one API process.
+- No real identity provider, Slack workspace, ingress or cloud cluster.
+- Changes on workloads controlled by an autoscaler or GitOps.
 
 ---
 

@@ -1,27 +1,9 @@
-# 60-second security demo
+# Demonstrations
 
-This demo is synthetic and does not contact a real vulnerability database or
-production system.
+## Reversible actions (recommended)
+Run `opspilot demo` after installing the package. It uses an isolated temporary database, requires no network or Kubernetes, and walks through a human-approved simulated scale change followed by expiry-driven restoration using an accelerated demo clock.
 
-1. Start the API:
+To see real wall-clock expiry, start the local API and dashboard with distinct keys as described in the [README](../README.md). Create a demo proposal, approve it and wait one minute. Inspect the resulting audit and replica state.
 
-   ```bash
-   opspilot serve
-   ```
-
-2. Run the demo:
-
-   ```bash
-   opspilot-demo
-   ```
-
-The demo creates:
-
-- An internet-facing synthetic service
-- A critical known-exploited synthetic CVE finding
-- A synthetic cryptographic asset with PQC readiness status
-- A synthetic incident
-- A prioritized security summary
-
-Use the output to verify the exact workflow before integrating an organization's
-real SBOM, vulnerability scanner, asset inventory, and cryptographic inventory.
+## Security evidence
+`python scripts/demo_security.py` records synthetic incident, CVE and cryptographic inventory findings against a running local API. It does not contact a real vulnerability database. See [evidence guide](EVIDENCE.md).

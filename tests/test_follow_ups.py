@@ -51,3 +51,23 @@ def test_shift_handoff(tmp_path, monkeypatch):
     result = CliRunner().invoke(cli.app, ["follow-ups", "--owner", "team a", "--overdue"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["items"] == data["items"]
+
+
+def test_backfill_and_mutations(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "legacy.db")
+    incident = Incident(title="Legacy", action_items=[ActionItem(description="Review")])
+    with sqlite3.connect(path) as con:
+        con.execute("CREATE TABLE incidents(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+        con.execute("INSERT INTO incidents VALUES (?,?)", (incident.id, incident.model_dump_json()))
+    store = IncidentStore(path)
+    assert IncidentStore(path).follow_ups("", False, 10, 0)["total"] == 1
+    incident.action_items[0] = ActionItem(description="Review", status="done")
+    store.save(incident)
+    assert store.follow_ups(None, False, 10, 0)["total"] == 0
+    incident.action_items.append(ActionItem(description="Report"))
+    store.save(incident)
+    assert store.follow_ups(None, False, 10, 0)["total"] == 1
+    store.delete(incident.id)
+    assert store.follow_ups(None, False, 10, 0)["total"] == 0

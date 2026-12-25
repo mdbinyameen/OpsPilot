@@ -22,7 +22,7 @@ persistence:
   storageClass: ""
 
 containment:
-  # Namespaces OpsPilot may change. Empty means it cannot change anything.
+  # Namespaces whose Deployments OpsPilot may scale. Empty disables live changes.
   namespaces: []
 
 # Policy files, name to content. See examples/policies.
