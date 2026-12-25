@@ -1,3 +1,23 @@
+# v0.3.1 — Autoscalers, GitOps and single sign-on
+
+## Files changed
+
+- `src/opspilot/containment.py`: refuse counts an autoscaler would override, detect Argo CD and Flux, and finish cleanly when they restore the count first.
+- `charts/opspilot/templates/rbac.yaml`: `list` on autoscalers in allowed namespaces.
+- `src/opspilot/slack.py`, `web/src/Actions.tsx`: show the plan warning before approval.
+- `tests/test_kubernetes_integration.py`: real autoscaler test, run in CI.
+
+## Verification
+
+- Argo CD with self-heal and Flux each undid a live change on kind. The action ended as `rolled_back` and the Deployment accepted a new action.
+- Browser sign-on through Keycloak 26: approver, viewer and no-group accounts.
+
+## Not verified
+
+- KEDA on a cluster (unit test only), a real Slack workspace, or a cloud cluster.
+
+---
+
 # v0.3.0 — Team installation, identity, policies and scale
 
 Merges the released v0.2.0 reversible-action lifecycle with environment discovery, monitoring and the
@@ -16,8 +36,8 @@ See the v0.3.0 release notes for results. Database-backed suites run on SQLite a
 
 ## Not verified
 
-- No real identity provider, Slack workspace, ingress or cloud cluster.
-- Changes on workloads controlled by an autoscaler or GitOps.
+- No Slack workspace, ingress or cloud cluster. Single sign-on was verified in v0.3.1.
+- Changes on workloads controlled by an autoscaler or GitOps. Addressed in v0.3.1.
 
 ---
 

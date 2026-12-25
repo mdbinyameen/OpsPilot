@@ -59,6 +59,8 @@ def describe(record, event: str, actor: str) -> str:
     ]
     if event == "propose":
         lines.append(f"Reason: {record.justification[:500]}")
+        if plan.get("warning"):
+            lines.append(f"Warning: {plan['warning']}")
     elif record.execution_output:
         lines.append(record.execution_output[-500:])
     return "\n".join(lines) + f"\n{record.id}"

@@ -198,6 +198,7 @@ class ContainmentStore:
 class ScaleProvider(Protocol):
     def read(self, target: str) -> dict: ...
     def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict: ...
+    def check_autoscaler(self, target: str, replicas: int) -> None: ...
 
 
 class DemoScaleProvider:
@@ -212,6 +213,9 @@ class DemoScaleProvider:
             raise ValueError("Demo target must be demo/web")
         return {"uid": target, "revision": str(row[1]), "replicas": row[0],
                 "marker": row[2], "ready_replicas": row[0], "annotations_present": True}
+
+    def check_autoscaler(self, target: str, replicas: int) -> None:
+        pass
 
     def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict:
         with self.store.connect() as connection:
@@ -255,6 +259,32 @@ class KubernetesContainmentAdapter:
             raise ProviderUnavailable("Kubernetes request unavailable or outcome uncertain") from exc
 
     @staticmethod
+    def managed_by(meta: dict) -> str | None:
+        labels, annotations = meta.get("labels") or {}, meta.get("annotations") or {}
+        managers = {entry.get("manager", "") for entry in meta.get("managedFields") or []}
+        if ("argocd.argoproj.io/tracking-id" in annotations or "argocd.argoproj.io/instance" in labels
+                or any(name.startswith("argocd-") for name in managers)):
+            return "Argo CD"
+        if any(name.split("/")[0].endswith(".toolkit.fluxcd.io") for name in labels):
+            return "Flux"
+        return None
+
+    def check_autoscaler(self, target: str, replicas: int) -> None:
+        """Refuse a replica count that an autoscaler would override."""
+        prefix = self._args(target)
+        found = self.run([*prefix[:-2], "get", "horizontalpodautoscalers", "-o", "json"])
+        for item in found.get("items", []):
+            ref = item["spec"]["scaleTargetRef"]
+            if ref.get("kind") != "Deployment" or ref.get("name") != prefix[-1]:
+                continue
+            name = item["metadata"]["name"]
+            if "scaledobject.keda.sh/name" in (item["metadata"].get("labels") or {}):
+                raise Conflict(f"KEDA controls this Deployment through autoscaler {name}; pause its ScaledObject instead")
+            # Kubernetes pauses an autoscaler at zero replicas, unless it may scale to zero itself.
+            if replicas or item["spec"].get("minReplicas") == 0:
+                raise Conflict(f"Autoscaler {name} would override this replica count; change the autoscaler instead")
+
+    @staticmethod
     def snapshot(obj: dict) -> dict:
         try:
             meta, spec = obj["metadata"], obj["spec"]
@@ -264,6 +294,7 @@ class KubernetesContainmentAdapter:
             annotations = meta.get("annotations") or {}
             status = obj.get("status", {})
             return {"uid": uid, "revision": revision, "replicas": replicas,
+                    "managed_by": KubernetesContainmentAdapter.managed_by(meta),
                     "marker": annotations.get(MARKER), "annotations_present": "annotations" in meta and meta["annotations"] is not None,
                     "ready_replicas": status.get("readyReplicas", 0),
                     "observed_generation": status.get("observedGeneration"), "generation": meta.get("generation")}
@@ -272,7 +303,7 @@ class KubernetesContainmentAdapter:
 
     def read(self, target: str) -> dict:
         prefix = self._args(target)
-        return self.snapshot(self.run([*prefix[:-2], "get", *prefix[-2:], "-o", "json"]))
+        return self.snapshot(self.run([*prefix[:-2], "get", *prefix[-2:], "-o", "json", "--show-managed-fields"]))
 
     def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict:
         prefix = self._args(target)
@@ -330,19 +361,24 @@ class ReversibleActions:
                 record.rollback_payload = {"mode": "preview_only", "before": None, "after": record.replicas,
                                            "note": "No cluster queried; no mutation or rollback will execute"}
             else:
-                before = self.provider(record).read(record.target_identifier)
+                provider = self.provider(record)
+                before = provider.read(record.target_identifier)
                 if before["replicas"] == record.replicas:
                     raise ValueError("Target already has requested replica count")
                 if before["marker"] is not None:
                     previous = self.store.get(before["marker"])
                     if not previous or previous.status != ContainmentStatus.KEPT:
                         raise Conflict("Target has an existing OpsPilot action marker")
+                provider.check_autoscaler(record.target_identifier, record.replicas)
+                warning = "Restores desired replica count, not application data or health"
+                if before.get("managed_by"):
+                    warning += f". {before['managed_by']} manages this Deployment and may undo the change early if Git sets replicas"
                 record.rollback_payload = {
                     "version": 1, "mode": "simulation" if record.action_type == ContainmentActionType.DEMO_SCALE else "kubernetes",
                     "context": None if record.action_type == ContainmentActionType.DEMO_SCALE else os.getenv("OPSPILOT_KUBE_CONTEXT"),
                     "before": before, "after": record.replicas,
                     "rollback": {"replicas": before["replicas"], "marker": before["marker"]},
-                    "warning": "Restores desired replica count, not application data or health",
+                    "warning": warning,
                 }
             record.plan_digest = digest(record)
             return self.store.create(record)
@@ -382,6 +418,7 @@ class ReversibleActions:
             before = plan["before"]
             if any(current[k] != before[k] for k in ("uid", "revision", "replicas", "marker")):
                 raise Conflict("Target changed since preview; create a fresh proposal")
+            provider.check_autoscaler(record.target_identifier, plan["after"])
             record.status = ContainmentStatus.EXECUTING
             record.executed_at = utcnow()
             record.rollback_due_at = record.executed_at + timedelta(minutes=record.ttl_minutes)
@@ -422,14 +459,19 @@ class ReversibleActions:
                 provider = self.provider(record)
                 observed = provider.read(record.target_identifier)
                 before = plan["before"]
-                if previous_attempt and all(observed[k] == before[k] for k in ("uid", "replicas", "marker")):
+                if (previous_attempt or record.applied_state) and all(
+                    observed[k] == before[k] for k in ("uid", "replicas", "marker")
+                ):
                     # A previous rollback may have completed before the process
-                    # died. Verify the desired fields without applying it twice.
+                    # died, or GitOps restored everything. Do not apply it twice.
                     restored = observed
                 else:
-                    if not self.owned(record, observed):
+                    # GitOps or a deploy may restore the count first. Then only the marker is left to remove.
+                    already_restored = (observed["uid"] == before["uid"] and observed["marker"] == record.id
+                                        and observed["replicas"] == before["replicas"])
+                    if not already_restored and not self.owned(record, observed):
                         raise Conflict("Target identity, ownership or replica count changed; inspect manually")
-                    if record.applied_state:
+                    if record.applied_state and not already_restored:
                         # Kubernetes resourceVersion changes for status updates;
                         # generation instead detects spec drift including ABA.
                         guard = "generation" if plan["mode"] == "kubernetes" else "revision"

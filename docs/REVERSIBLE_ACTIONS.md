@@ -8,7 +8,9 @@
 - Live execution is blocked unless explicitly configured, the API requires authentication, and the expiry worker is healthy.
 - The execution journal and deadline are committed before I/O. On restart, uncertain execution is **not repeated**; the worker attempts safe compensation. Rollback writes also have persistent intent.
 - At expiry the worker processes the action; retryable provider failures use bounded exponential backoff (up to ten attempts, capped at five minutes between automatic retries). Drift, ambiguous state or exhausted retries becomes `needs_attention`. Inspect and resolve with your operator runbook. Never assume that expiry means rollback succeeded.
-- Verify UID and marker ownership and replica count before restoring; generation or simulation revision detect spec drift. Compare-and-set protects writes from intervening changes. External controllers such as HPA and GitOps may still override changes; **do not test on controlled workloads without coordinating those controllers**.
+- Verify UID and marker ownership and replica count before restoring; generation or simulation revision detect spec drift. Compare-and-set protects writes from intervening changes.
+- OpsPilot refuses a replica count that a HorizontalPodAutoscaler would override. Scaling to zero is allowed, because Kubernetes pauses the autoscaler until replicas are restored. Deployments scaled by KEDA are refused.
+- Argo CD and Flux are detected and shown as a warning in the plan. If Git sets the replica count, they may undo the change within seconds; the action then ends as `rolled_back`. To make a change last, pause automatic sync first. Argo CD installations that track resources only by the `app.kubernetes.io/instance` label are detected through field ownership, which client tools can rewrite. Other GitOps tools are not detected.
 - Replica readiness is available separately from configuration verification. Neither proves application health, preserves ephemeral storage, restores deleted pods or reverses dependent side effects. Scaling down is disruptive.
 
 ## Local HTTP example
@@ -37,7 +39,7 @@ export OPSPILOT_APPROVER_KEY='replace-with-different-random-human-key'
 opspilot serve
 ```
 
-The operator must create the test namespace and Deployment before proposal. OpsPilot needs only `get` and `patch` on the selected Deployment. Example namespace-scoped Role (replace the namespace/name with your disposable test target and bind to your dedicated account, not cluster-admin):
+The operator must create the test namespace and Deployment before proposal. OpsPilot needs `get` and `patch` on the selected Deployment, and `list` on autoscalers in its namespace. Without `list`, live proposals and approvals are refused; rollback still works. Example namespace-scoped Role (replace the namespace/name with your disposable test target and bind to your dedicated account, not cluster-admin):
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -50,6 +52,9 @@ rules:
     resources: ["deployments"]
     resourceNames: ["web"]
     verbs: ["get", "patch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["list"]
 ```
 
 A Kubernetes Deployment patch permission can modify other Deployment fields if used outside OpsPilot. The agent must not have that credential. Restrict access to the host and API, use admission policy where appropriate, and rotate keys. Do not expose the service on the public Internet.

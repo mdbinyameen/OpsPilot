@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from opspilot.containment import ContainmentRecord, ContainmentStore, ReversibleActions
+from opspilot.containment import Conflict, ContainmentRecord, ContainmentStore, ReversibleActions
 
 pytestmark = pytest.mark.skipif(
     os.getenv("OPSPILOT_KIND_TEST") != "1",
@@ -52,5 +52,22 @@ def test_real_deployment_scale_and_restore(tmp_path, monkeypatch):
         deployment = json.loads(kubectl("get", "deployment", "web", "-n", namespace, "-o", "json").stdout)
         assert deployment["spec"]["replicas"] == 2
         assert service.observe(record.id)["replicas_ready"]
+        # A real autoscaler blocks other counts but pauses at zero.
+        kubectl("autoscale", "deployment", "web", "--min=2", "--max=4", "--cpu=80%", "-n", namespace)
+        proposal = dict(incident_id="test", asset_id="web", action_type="k8s_scale",
+                        target_identifier=namespace+"/web", evidence_ids=["test"],
+                        justification="Autoscaler test", dry_run=False, ttl_minutes=1)
+        with pytest.raises(Conflict, match="Autoscaler web"):
+            service.prepare(ContainmentRecord(id="blocked", replicas=1, **proposal))
+        paused = service.prepare(ContainmentRecord(id="paused", replicas=0, **proposal))
+        assert service.approve("paused", "test-human", paused.plan_digest).status.value == "executed"
+        time.sleep(20)  # Longer than one autoscaler sync.
+        assert service.observe("paused")["observed"]["replicas"] == 0
+        for _ in range(5):
+            paused = service.rollback("paused", "test-human")
+            if paused.status.value != "rollback_pending":
+                break
+            time.sleep(1)
+        assert paused.status.value == "rolled_back", paused.execution_output
     finally:
         kubectl("delete", "namespace", namespace, "--wait=false")
