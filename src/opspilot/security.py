@@ -1,14 +1,14 @@
 import json
-import sqlite3
-from pathlib import Path
 from threading import RLock
+
+from .db import connect, prepare
 
 
 class SecurityStore:
     def __init__(self, database: str = "opspilot.db"):
         self.database = database
         self._lock = RLock()
-        Path(database).parent.mkdir(parents=True, exist_ok=True) if database != ":memory:" else None
+        prepare(database)
         with self._connect() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS security_assets (\n                id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
@@ -24,8 +24,7 @@ class SecurityStore:
             )
 
     def _connect(self):
-        connection = sqlite3.connect(self.database, check_same_thread=False)
-        return connection
+        return connect(self.database)
 
     def _save(self, table: str, item_id: str, payload: dict):
         with self._lock, self._connect() as connection:

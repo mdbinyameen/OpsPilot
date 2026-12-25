@@ -1,105 +1,104 @@
-"""
-Policy engine for OpsPilot that evaluates policies against Kubernetes resources.
-"""
+"""Rules a containment action must satisfy. Loaded from YAML in OPSPILOT_POLICY_DIR."""
+
+import os
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 import yaml
-from pathlib import Path
-from typing import Dict, List, Any, Tuple
-from datetime import datetime
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
-class PolicyEvaluationError(Exception):
-    """Custom exception for policy evaluation errors."""
-    pass
+class PolicyError(Exception):
+    """Policies are configured but cannot be used. Callers must refuse the action."""
 
 
-class PolicyEngine:
-    """
-    Policy engine that evaluates Kubernetes resources against defined policies.
-    """
-    
-    def __init__(self, policy_directory: str = "examples/policies"):
-        self.policy_directory = policy_directory
-        self.policy_files = list(Path(policy_directory).glob "*.yaml")
-        if not self.policy_files:
-            raise PolicyEvaluationError(f"No policy files found in {policy_directory}")
-    
-    def load_policy(self, policy_file: str) -> Dict[str, Any]:
-        """Load a single policy file."""
-        with open(policy_file, 'r') as f:
-            return yaml.safe_load(f)
-    
-    def evaluate_policy(self, policy: Dict[str, Any], resource: Dict[str, Any]) -> Tuple[bool, str]:
-        """
-        Evaluate a single policy against a Kubernetes resource.
-        
-        Args:
-            policy: Policy definition as loaded from YAML
-            resource: Kubernetes resource to evaluate
-        
-        Returns:
-            Tuple of (policy_met, policy_reason)
-        """
-        # Check namespace restrictions
-        if 'namespace' in policy.get('restrictions', {}):
-            allowed_namespaces = policy['restrictions']['namespace'].get('allowed', [])
-            denied_namespaces = policy['restrictions']['namespace'].get('denied', [])
-            
-            resource_namespace = resource.get('metadata', {}).get('namespace', 'default')
-            
-            if resource_namespace in denied_namespaces:
-                return False, f"Namespace {resource_namespace} is not allowed by policy"
-            
-            if allowed_namespaces and resource_namespace not in allowed_namespaces:
-                return False, f"Namespace {resource_namespace} is not allowed by policy"
-        
-        # Check blast radius limits
-        if 'blast_radius' in policy.get('limits', {}):
-            max_resources = policy['limits']['blast_radius'].get('max_resources', float('inf'))
-            current_resource_count = len(self.get_all_resources())
-            
-            if current_resource_count >= max_resources:
-                return False, f"Blast radius limit exceeded: {current_resource_count} resources"
-        
-        # Check production approval requirement
-        if 'production_approval' in policy.get('requirements', {}):
-            production_approval_required = policy['requirements']['production_approval'].get('enabled', False)
-            
-            if production_approval_required and not resource.get('metadata', {}).get('annotations', {}).get('approved'):
-                return False, "Production approval required but not provided"
-        
-        return True, "Policy satisfied"
-    
-    def evaluate_resource(self, resource: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """
-        Evaluate a Kubernetes resource against all policies.
-        
-        Args:
-            resource: Kubernetes resource to evaluate
-        
-        Returns:
-            List of evaluation results for each policy
-        """
-        results = []
-        
-        for policy_file in self.policy_files:
-            try:
-                policy = self.load_policy(policy_file)
-                policy_met, reason = self.evaluate_policy(policy, resource)
-                results.append({
-                    'policy_name': policy.get('name', 'unnamed_policy'),
-                    'policy_file': policy_file.name,
-                    'policy_met': policy_met,
-                    'reason': reason,
-                    'evaluated_at': datetime.now().isoformat()
-                })
-            except Exception as e:
-                results.append({
-                    'policy_name': Path(policy_file).stem,
-                    'policy_file': policy_file.name,
-                    'policy_met': False,
-                    'reason': f"Policy evaluation error: {str(e)}",
-                    'evaluated_at': datetime.now().isoformat()
-                })
-        
-        return results
+class _Strict(BaseModel):
+    # A misspelled rule must fail to load, not silently allow everything.
+    model_config = ConfigDict(extra="forbid")
+
+
+class NamespaceRule(_Strict):
+    allowed: list[str] = Field(default_factory=list)
+    denied: list[str] = Field(default_factory=list)
+
+
+class Restrictions(_Strict):
+    namespace: NamespaceRule
+
+
+class BlastRadius(_Strict):
+    max_resources: int = Field(ge=0)
+
+
+class Limits(_Strict):
+    blast_radius: BlastRadius
+
+
+class ProductionApproval(_Strict):
+    enabled: bool = True
+    description: str = ""
+    namespaces: list[str] = Field(default=["production", "prod", "prod-*"], min_length=1)
+
+
+class Requirements(_Strict):
+    production_approval: ProductionApproval
+
+
+class Policy(_Strict):
+    name: str
+    description: str = ""
+    restrictions: Restrictions | None = None
+    limits: Limits | None = None
+    requirements: Requirements | None = None
+
+
+def load_policies(directory: str | None = None) -> list[Policy]:
+    directory = directory or os.getenv("OPSPILOT_POLICY_DIR")
+    if not directory:
+        return []
+    files = sorted(p for p in Path(directory).glob("*") if p.suffix in {".yaml", ".yml"})
+    if not files:
+        raise PolicyError(f"No policy files found in {directory}")
+    policies = []
+    for file in files:
+        try:
+            policies.append(Policy.model_validate(yaml.safe_load(file.read_text(encoding="utf-8"))))
+        except (OSError, yaml.YAMLError, ValidationError) as exc:
+            raise PolicyError(f"Policy {file.name} is not valid: {exc}") from exc
+    return policies
+
+
+def _matches(namespace: str, patterns: list[str]) -> bool:
+    return any(fnmatchcase(namespace, pattern) for pattern in patterns)
+
+
+def limits_blast_radius(policies: list[Policy]) -> bool:
+    return any(policy.limits for policy in policies)
+
+
+def violations(
+    policies: list[Policy],
+    namespace: str,
+    pods: int | None = None,
+    named_approver: bool | None = None,
+) -> list[str]:
+    """Explain each broken rule. None means that fact is not known yet, so its rule is skipped."""
+    problems = []
+    for policy in policies:
+        if policy.restrictions:
+            rule = policy.restrictions.namespace
+            if _matches(namespace, rule.denied):
+                problems.append(f"{policy.name}: namespace {namespace} is denied")
+            elif rule.allowed and not _matches(namespace, rule.allowed):
+                problems.append(f"{policy.name}: namespace {namespace} is not in the allowed list")
+        if policy.limits and pods is not None:
+            maximum = policy.limits.blast_radius.max_resources
+            if pods > maximum:
+                problems.append(f"{policy.name}: affects {pods} pods, limit is {maximum}")
+        if policy.requirements and named_approver is False:
+            rule = policy.requirements.production_approval
+            if rule.enabled and _matches(namespace, rule.namespaces):
+                problems.append(
+                    f"{policy.name}: {namespace} needs an approver signed in by name, not a shared key"
+                )
+    return problems

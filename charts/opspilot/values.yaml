@@ -1,0 +1,47 @@
+image:
+  repository: ghcr.io/mdbinyameen/opspilot
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Required. A Secret whose keys become environment variables, for example
+# OPSPILOT_API_KEY, OPSPILOT_APPROVER_KEY, OPSPILOT_OIDC_CLIENT_SECRET.
+existingSecret: ""
+
+# Non-secret settings, for example OPSPILOT_PUBLIC_URL.
+env: {}
+
+# Set to true and put a postgresql:// URL in the Secret as OPSPILOT_DB.
+# Required for more than one replica.
+postgres: false
+replicaCount: 1
+
+# SQLite storage, used when postgres is false. The claim is kept on uninstall.
+persistence:
+  size: 2Gi
+  storageClass: ""
+
+containment:
+  # Namespaces OpsPilot may change. Empty means it cannot change anything.
+  namespaces: []
+
+# Policy files, name to content. See examples/policies.
+policies: {}
+
+service:
+  type: ClusterIP
+  port: 8000
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecret: ""
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    memory: 512Mi

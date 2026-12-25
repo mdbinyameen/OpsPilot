@@ -1,4 +1,5 @@
 import os
+from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -6,13 +7,18 @@ from mcp.server.fastmcp import FastMCP
 from .adapters import KeyLookupError, discover_adapters, query_adapter
 from .discovery import load_profile, merge_discovered_tools, save_profile
 from .evidence import EvidenceStore
-from .security import SecurityStore
+from .mcp_inventory import HostInventory
 
 BASE_URL = os.getenv("OPSPILOT_URL", "http://127.0.0.1:8000").rstrip("/")
 API_KEY = os.getenv("OPSPILOT_API_KEY")
 mcp = FastMCP(
     "OpsPilot",
-    instructions="Use OpsPilot as a neutral evidence ledger for incidents. Prefer existing organization tools to collect evidence; never present correlation as causation.",
+    instructions=(
+        "For environment discovery, inventory visible infrastructure MCP tools in the host. "
+        "Use authorized read-only list operations and send minimal labels in one "
+        "sync_mcp_inventory batch. Use discover_environment with only=['mcp'] for direct refresh. "
+        "Never include secrets or infer root cause from correlation."
+    ),
 )
 
 
@@ -24,6 +30,33 @@ def _request(method: str, path: str, **kwargs):
     response = httpx.request(method, BASE_URL + path, headers=_headers(), timeout=10, **kwargs)
     response.raise_for_status()
     return response.json() if response.content else None
+
+
+@mcp.tool()
+def sync_mcp_inventory(sources: list[HostInventory]) -> dict[str, Any]:
+    """Publish a complete batch from the host's visible MCP connections without vendor CLIs.
+
+    For each authorized inventory read supply server, tool, and items with name, kind,
+    optional scope, detail, health and depends_on (names in the same scope). Use
+    Service dependency rows for observed caller-to-callee links. Do not guess links.
+    Use partial=true for truncated reads, failed=true for
+    errors, and server alone for listed-only tools. Never include credentials or raw responses.
+    """
+    from .environment import initialize
+
+    data, path = initialize(["mcp"], host_updates=sources)
+    return {"dashboard":path.as_uri(), **data}
+
+
+@mcp.tool()
+def discover_environment(only: list[str] | None = None, github_org: str | None = None) -> dict:
+    """Read active CLI contexts and write a local SQLite snapshot and offline dashboard.
+    Use only=["mcp"] to skip all vendor CLIs. Limit with mcp, git, docker, kubectl, gh, aws, az or gcloud. No infrastructure changes.
+    """
+    from .environment import initialize
+
+    data, path = initialize(only, github_org)
+    return {"dashboard": path.as_uri(), **data}
 
 
 @mcp.tool()
@@ -59,8 +92,7 @@ def organization_profile_resource() -> str:
 def incident_audit_resource(incident_id: str) -> str:
     import json
 
-    evidence_store = EvidenceStore(os.getenv("OPSPILOT_DB", "opspilot.db"))
-    return json.dumps(evidence_store.audit_list(incident_id), indent=2)
+    return json.dumps(_request("GET", f"/incidents/{incident_id}/audit"), indent=2)
 
 
 @mcp.tool()
@@ -107,7 +139,7 @@ def add_sbom(
 
 @mcp.tool()
 def security_summary() -> dict:
-    return SecurityStore(os.getenv("OPSPILOT_DB", "opspilot.db")).summary()
+    return _request("GET", "/security/summary")
 
 
 @mcp.tool()
@@ -307,8 +339,7 @@ def generate_report(incident_id: str, format: str = "markdown") -> str | dict:
 
 @mcp.tool()
 def get_audit_log(incident_id: str) -> list[dict]:
-    evidence_store = EvidenceStore(os.getenv("OPSPILOT_DB", "opspilot.db"))
-    return evidence_store.audit_list(incident_id)
+    return _request("GET", f"/incidents/{incident_id}/audit")
 
 
 @mcp.tool()

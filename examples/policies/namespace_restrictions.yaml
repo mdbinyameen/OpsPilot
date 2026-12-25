@@ -1,5 +1,5 @@
 name: NamespaceRestrictionsPolicy
-description: Restricts deployment to specific namespaces
+description: Limits containment to these namespaces. Patterns such as team-* are allowed.
 restrictions:
   namespace:
     allowed:

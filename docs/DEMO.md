@@ -12,7 +12,7 @@ production system.
 2. Run the demo:
 
    ```bash
-   python scripts/demo_security.py
+   opspilot-demo
    ```
 
 The demo creates:

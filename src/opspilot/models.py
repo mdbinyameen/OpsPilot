@@ -16,7 +16,7 @@ class IncidentStatus(str, Enum):
     resolved = "resolved"
 
 
-class ActionStatus(str, Enum):
+class ActionItemStatus(str, Enum):
     open = "open"
     done = "done"
 
@@ -25,7 +25,7 @@ class ActionItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid4()))
     description: str = Field(min_length=1, max_length=500)
     owner: str = ""
-    status: ActionStatus = ActionStatus.open
+    status: ActionItemStatus = ActionItemStatus.open
     due_at: datetime | None = None
 
 
@@ -189,7 +189,7 @@ class ActionStatus(str, Enum):
     REJECTED = "rejected"
     CANCELLED = "cancelled"
     ROLLBACK_PENDING = "rollback_pending"
-    ROLLED_BACK = "rolled_back
+    ROLLED_BACK = "rolled_back"
     ROLLBACK_FAILED = "rollback_failed"
 
 

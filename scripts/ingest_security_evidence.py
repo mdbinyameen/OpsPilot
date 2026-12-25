@@ -10,7 +10,9 @@ BASE_URL = os.getenv("OPSPILOT_URL", "http://127.0.0.1:8000")
 
 
 def request(method: str, path: str, payload: dict | None = None):
-    response = httpx.request(method, BASE_URL + path, json=payload, timeout=30)
+    key = os.getenv("OPSPILOT_API_KEY")
+    headers = {"X-API-Key": key} if key else {}
+    response = httpx.request(method, BASE_URL + path, json=payload, headers=headers, timeout=30)
     response.raise_for_status()
     return response.json()
 
@@ -22,9 +24,29 @@ def run(command: list[str], timeout: int = 120) -> str:
     return result.stdout
 
 
+def license_names(entries: list) -> list[str]:
+    names = []
+    for entry in entries:
+        if isinstance(entry, str):
+            names.append(entry)
+        elif isinstance(entry, dict):
+            detail = entry.get("license") or entry
+            name = (
+                detail.get("id")
+                or detail.get("name")
+                or detail.get("value")
+                or detail.get("expression")
+            )
+            if name:
+                names.append(name)
+    return names
+
+
 def parse_syft(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
-    artifacts = data.get("artifacts", [])
+    artifacts = data.get("artifacts", data.get("components"))
+    if not isinstance(artifacts, list):
+        raise ValueError("Expected Syft artifacts or CycloneDX components")
     return {
         "format": data.get("bomFormat", "syft") or "syft",
         "components": [
@@ -34,7 +56,7 @@ def parse_syft(path: Path) -> dict:
                 "purl": item.get("purl"),
                 "ecosystem": item.get("type", ""),
                 "supplier": "",
-                "licenses": item.get("licenses", []),
+                "licenses": license_names(item.get("licenses") or []),
             }
             for item in artifacts
         ],
@@ -55,7 +77,7 @@ def parse_vulnerability_json(path: Path) -> list[dict]:
                     "package": vulnerability.get("PkgName", ""),
                     "installed_version": vulnerability.get("InstalledVersion", ""),
                     "fixed_version": vulnerability.get("FixedVersion") or None,
-                    "known_exploited": bool(vulnerability.get("VendorIDs", [])),
+                    "known_exploited": False,
                     "source": "trivy",
                 }
             )
@@ -65,6 +87,8 @@ def parse_vulnerability_json(path: Path) -> list[dict]:
 def ingest(asset_id: str, sbom_path: str | None, findings_path: str | None, tls_host: str | None):
     if sbom_path:
         sbom = parse_syft(Path(sbom_path))
+        for component in sbom["components"]:
+            component["asset_id"] = asset_id
         request(
             "POST",
             "/security/sbom",
@@ -90,19 +114,6 @@ def ingest(asset_id: str, sbom_path: str | None, findings_path: str | None, tls_
                 "endpoint": tls_host,
                 "pqc_status": "inventory_needed",
                 "source": "testssl.sh",
-            },
-        )
-        request(
-            "POST",
-            "/security/vulnerabilities",
-            {
-                "cve_id": "TLS-INVENTORY",
-                "title": "TLS inventory evidence collected; classify findings separately",
-                "severity": "unknown",
-                "package": "TLS",
-                "affected_assets": [asset_id],
-                "source": "testssl.sh",
-                "external_ref": tls_host,
             },
         )
     print(json.dumps(request("GET", "/security/summary"), indent=2))

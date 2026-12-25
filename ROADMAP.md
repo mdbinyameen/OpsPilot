@@ -17,7 +17,7 @@ feedback and community issues.
 - [x] Pagination and filtering
 - [ ] Retention policies
 - [x] Optional API key authentication
-- [ ] Role-based access
+- [x] Role-based access
 - [ ] OpenAPI client generation
 
 ## v0.3 — Investigation workflows
@@ -51,6 +51,6 @@ investigation features beyond the containment proof.
 
 ## Later
 - [ ] Optional AI provider adapters with redaction and human review
-- [ ] Multi-user deployment and role-based access
+- [x] Multi-user deployment and role-based access
 - [x] Incident audit trail
-- [ ] Kubernetes deployment examples
+- [x] Kubernetes deployment (Helm chart)

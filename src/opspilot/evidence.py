@@ -1,10 +1,10 @@
 import hashlib
 import json
 import re
-import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 from threading import RLock
+
+from .db import connect, prepare
 
 REDACTION_PATTERNS = (
     (re.compile("(?i)(bearer\\s+[A-Za-z0-9._~+/=-]+)"), "Bearer [REDACTED]"),
@@ -52,11 +52,20 @@ def normalize_evidence(raw: dict) -> dict:
     }
 
 
+def _redact_values(value):
+    # Redact before encoding so replacement patterns cannot consume JSON delimiters.
+    if isinstance(value, dict):
+        return {key: _redact_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_values(item) for item in value]
+    return redact_text(value) if isinstance(value, str) else value
+
+
 class EvidenceStore:
     def __init__(self, database: str = "opspilot.db"):
         self.database = database
         self._lock = RLock()
-        Path(database).parent.mkdir(parents=True, exist_ok=True) if database != ":memory:" else None
+        prepare(database)
         with self._connect() as connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS evidence (\n                incident_id TEXT NOT NULL,\n                fingerprint TEXT NOT NULL,\n                payload TEXT NOT NULL,\n                PRIMARY KEY (incident_id, fingerprint)\n            )"
@@ -66,23 +75,18 @@ class EvidenceStore:
             )
 
     def _connect(self):
-        connection = sqlite3.connect(self.database, check_same_thread=False)
-        return connection
+        return connect(self.database)
 
     def add_evidence(self, incident_id: str, raw: dict) -> dict:
         evidence = normalize_evidence(raw)
         fingerprint = evidence_fingerprint(evidence)
         with self._lock, self._connect() as connection:
-            existed = connection.execute(
-                "SELECT 1 FROM evidence WHERE incident_id=? AND fingerprint=?",
-                (incident_id, fingerprint),
-            ).fetchone()
-            if not existed:
-                connection.execute(
-                    "INSERT INTO evidence(incident_id, fingerprint, payload) VALUES (?, ?, ?)",
-                    (incident_id, fingerprint, json.dumps(evidence)),
-                )
-        return {**evidence, "fingerprint": fingerprint, "deduplicated": bool(existed)}
+            inserted = connection.execute(
+                "INSERT INTO evidence(incident_id, fingerprint, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(incident_id, fingerprint) DO NOTHING",
+                (incident_id, fingerprint, json.dumps(evidence)),
+            ).rowcount
+        return {**evidence, "fingerprint": fingerprint, "deduplicated": not inserted}
 
     def list_evidence(self, incident_id: str) -> list[dict]:
         with self._lock, self._connect() as connection:
@@ -102,12 +106,12 @@ class EvidenceStore:
             "incident_id": incident_id,
             "action": action,
             "actor": actor,
-            "payload": redact_text(json.dumps(payload, sort_keys=True)),
+            "payload": json.dumps(_redact_values(payload), sort_keys=True),
             "occurred_at": datetime.now(timezone.utc).isoformat(),
         }
         with self._lock, self._connect() as connection:
             cursor = connection.execute(
-                "INSERT INTO audit(incident_id, action, actor, payload, occurred_at) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO audit(incident_id, action, actor, payload, occurred_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
                 (
                     record["incident_id"],
                     record["action"],
@@ -116,7 +120,7 @@ class EvidenceStore:
                     record["occurred_at"],
                 ),
             )
-            record["id"] = cursor.lastrowid
+            record["id"] = cursor.fetchone()[0]
         return record
 
     def audit_list(self, incident_id: str | None = None) -> list[dict]:

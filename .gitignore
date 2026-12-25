@@ -13,8 +13,14 @@ build/
 *.egg-info/
 web/node_modules/
 web/dist/
+src/opspilot/dashboard/
 .DS_Store
 
 # Generated binaries and build metadata
 pqcheck/pqcheck
 *.tsbuildinfo
+
+# Local discovery output
+opspilot-environment.html
+opspilot.organization.json
+opspilot.adapters.json

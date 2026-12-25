@@ -1,46 +1,47 @@
-import unittest
-from unittest.mock import Mock, patch
+import sqlite3
 
-from src.opspilot.containment import ContainmentRecord, ContainmentStatus, ContainmentActionType
+import pytest
 
-
-class TestContainment(unittest.TestCase):
-    def test_invalid_state_transition(self):
-        """Test that containment proposals cannot transition to invalid states"""
-        # Create a containment record in PENDING_APPROVAL state
-        record = ContainmentRecord(
-            id="test-id",
-            incident_id="test-incident",
-            asset_id="test-asset",
-            action_type=ContainmentActionType.K8S_SCALE_ZERO,
-            target_identifier="default/test-deployment",
-            evidence_ids=["test-evidence"],
-        )
-        
-        # Test that we can't transition from PENDING_APPROVAL to EXECUTED directly
-        # This would require checking the state transition logic in the API
-        self.assertEqual(record.status, ContainmentStatus.PENDING_APPROVAL)
-        
-    def test_duplicate_idempotency_keys(self):
-        """Test duplicate idempotency key handling"""
-        # This test would require checking for duplicate IDs in the database
-        pass
-
-    def test_dry_run_isolation(self):
-        """Test that dry-run containment operations don't affect real infrastructure"""
-        # Test that dry-run operations don't execute actual commands
-        pass
-
-    def test_rollback_verification_failure(self):
-        """Test rollback behavior when rollback fails"""
-        # Test rollback failure handling
-        pass
-
-    def test_yaml_policy_evaluation(self):
-        """Test YAML policy evaluation for containment actions"""
-        # Test that YAML policies are properly evaluated
-        pass
+from opspilot.containment import ContainmentRecord, ContainmentStatus, ContainmentStore
+from opspilot.policy import PolicyError, load_policies, violations
 
 
-if __name__ == '__main__':
-    unittest.main()
+def test_duplicate_record_cannot_replace_original(tmp_path):
+    store = ContainmentStore(str(tmp_path / "records.db"))
+    record = ContainmentRecord(
+        id="cnt-1",
+        incident_id="inc-1",
+        asset_id="asset-1",
+        action_type="k8s_scale_zero",
+        target_identifier="staging/api",
+        evidence_ids=["observation"],
+        justification="Isolate staging service",
+    )
+    assert store.create(record).status == ContainmentStatus.PENDING_APPROVAL
+    with pytest.raises(sqlite3.IntegrityError):
+        store.create(record.model_copy(update={"status": ContainmentStatus.EXECUTED}))
+    assert store.list_records() == [record]
+
+
+def test_example_policies():
+    policies = load_policies("examples/policies")
+    assert violations(policies, "staging", pods=100, named_approver=False) == []
+    assert "denied" in violations(policies, "default")[0]
+    assert "allowed list" in violations(policies, "sandbox")[0]
+    assert "101 pods" in violations(policies, "staging", pods=101)[0]
+    assert "signed in by name" in violations(policies, "production", named_approver=False)[0]
+    assert violations(policies, "production", pods=1, named_approver=True) == []
+
+
+@pytest.mark.parametrize("text", [
+    "name: x\nlimit: {blast_radius: {max_resources: 1}}",
+    "name: x\nrestrictions: {namespace: {deny: [a]}}",
+    "name: [",
+    "",
+])
+def test_unusable_policies_are_refused(tmp_path, text):
+    with pytest.raises(PolicyError):
+        load_policies(str(tmp_path))  # Configured but empty.
+    (tmp_path / "rule.yaml").write_text(text)
+    with pytest.raises(PolicyError):
+        load_policies(str(tmp_path))

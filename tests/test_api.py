@@ -230,8 +230,8 @@ exit 1
     record = ContainmentRecord(id="cnt-test", **proposal.model_dump())
     adapter = KubernetesContainmentAdapter(str(fake))
     execute, rollback, evidence = adapter.scale_zero(record)
-    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=0"]
-    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--replicas=3"]
+    assert execute == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=3", "--replicas=0"]
+    assert rollback == ["scale", "deployment", "payments-api", "-n", "payments", "--current-replicas=0", "--replicas=3"]
     assert evidence == "previous_replicas=3"
 
 
@@ -298,3 +298,27 @@ def test_approver_key_cannot_equal_agent_key(monkeypatch, tmp_path):
         "X-Approver-Key": "same-secret",
     })
     assert response.status_code == 503
+
+
+def test_dashboard_updates_reach_reports_and_audit(tmp_path):
+    reset_api(tmp_path)
+    client = TestClient(api.app)
+    item = client.post("/incidents", json={"title": "Queue timeout"}).json()
+    path = "/incidents/" + item["id"]
+    changes = {
+        "status": "monitoring",
+        "summary": "Queue drained",
+        "owner": "platform",
+        "action_items": [{"description": "Review retries", "owner": "payments", "status": "done"}],
+    }
+    updated = client.patch(path, json=changes)
+    assert updated.is_success
+    assert updated.json()["action_items"] == client.get(path).json()["action_items"]
+    assert client.patch(path, json={"status": None}).status_code == 422
+    report = client.get(path + "/report").json()
+    assert report["action_items"][0]["status"] == "done"
+    assert report["owner"] == "platform"
+    markdown = client.get(path + "/report.md").text
+    assert "[x] Review retries (payments)" in markdown
+    assert "Queue drained" in markdown
+    assert client.get(path + "/audit").json()[-1]["action"] == "incident.update"

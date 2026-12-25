@@ -1,6 +1,6 @@
 # Architecture
 
-OpsPilot v0.1 is a local-first, single-instance application.
+OpsPilot is a self-hosted application for one organization.
 
 ```text
 Agent / MCP skill / existing organization MCP servers
@@ -9,7 +9,7 @@ Agent / MCP skill / existing organization MCP servers
       FastAPI
           |
           v
-  Normalized evidence + audit store (SQLite)
+  Normalized evidence + audit store (SQLite or PostgreSQL)
           |
           v
  Correlation + report engine
@@ -26,11 +26,15 @@ Agent / MCP skill / existing organization MCP servers
 - Integrations should be adapters, not hard dependencies.
 - Sensitive operational data should remain under operator control.
 
-## Current limitations
-The original local MVP does not provide multi-tenancy, distributed storage, high availability, or production-grade external queueing. API key protection and incident audit storage are available; full role-based access and retention policies remain roadmap work.
-Do not expose the API directly to the public internet. SQLite is intended for
-local evaluation and small deployments.
+## Deployment
 
+One process serves the API, the dashboard and the rollback worker. SQLite supports a single
+process. PostgreSQL supports several: every status change is a compare-and-set in the database,
+and rollback is safe to repeat, so replicas do not need leader election.
+
+## Current limitations
+There is no multi-tenancy, evidence retention policy or PostgreSQL migration from SQLite.
+Slack messages are sent once. Put the API behind TLS.
 
 ## Agent orchestration flow
 

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: opspilot
+description: Approval-gated infrastructure actions with verified rollback
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+home: https://github.com/mdbinyameen/OpsPilot
