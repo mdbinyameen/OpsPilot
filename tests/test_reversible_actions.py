@@ -16,11 +16,12 @@ from opspilot.containment import (
     ReversibleActions,
     utcnow,
 )
+from opspilot.db import is_postgres
 
 
 @pytest.fixture
-def service(tmp_path):
-    return ReversibleActions(ContainmentStore(str(tmp_path / "actions.db")))
+def service(database):
+    return ReversibleActions(ContainmentStore(database))
 
 
 def proposal(service, record_id="a", **kwargs):
@@ -200,6 +201,9 @@ def test_kubernetes_patch_uses_uid_revision_and_replica_tests(monkeypatch):
 
 def test_single_worker_lease(service):
     import sqlite3
+
+    if is_postgres(service.store.database):
+        pytest.skip("PostgreSQL replicas are serialized per operation")
 
     with service.store.exclusive_service():
         with pytest.raises(sqlite3.OperationalError), service.store.exclusive_service():

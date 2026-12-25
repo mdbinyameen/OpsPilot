@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-import sqlite3
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from pathlib import Path
-from threading import RLock
 from typing import Protocol
 
 from pydantic import BaseModel, Field
+
+from .auth import auth_store
+from .db import OperationLock, connect, errors, is_postgres, prepare
+
+logger = logging.getLogger(__name__)
 
 
 def utcnow() -> datetime:
@@ -75,6 +78,7 @@ class ContainmentRecord(ContainmentProposal):
 
 PROTECTED_NAMESPACES = {"default", "kube-system", "kube-public", "kube-node-lease", "opspilot"}
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+IN_CLUSTER = "in-cluster"
 MARKER = "opspilot.io/reversible-action"
 MARKER_PATH = "/metadata/annotations/opspilot.io~1reversible-action"
 
@@ -106,34 +110,40 @@ class ContainmentStore:
         if database == ":memory:":
             raise ValueError("Reversible actions require a persistent database")
         self.database = database
-        Path(database).parent.mkdir(parents=True, exist_ok=True)
+        prepare(database)
         with self.connect() as connection:
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS containment (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS containment_audit (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL,
-                    timestamp TEXT NOT NULL, actor TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS demo_targets (
-                    name TEXT PRIMARY KEY, replicas INTEGER NOT NULL, revision INTEGER NOT NULL,
-                    marker TEXT
-                );
-                INSERT OR IGNORE INTO demo_targets VALUES ('demo/web', 3, 1, NULL);
-            """)
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS containment (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+            )
+            connection.execute("""CREATE TABLE IF NOT EXISTS containment_audit (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL,
+                timestamp TEXT NOT NULL, actor TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL
+            )""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS demo_targets (
+                name TEXT PRIMARY KEY, replicas INTEGER NOT NULL, revision INTEGER NOT NULL,
+                marker TEXT
+            )""")
+            connection.execute(
+                "INSERT INTO demo_targets(name,replicas,revision,marker) "
+                "VALUES ('demo/web', 3, 1, NULL) ON CONFLICT(name) DO NOTHING"
+            )
 
-    @contextmanager
     def connect(self):
-        connection = sqlite3.connect(self.database, timeout=30)
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        return connect(self.database)
+
+    def counts(self) -> list[tuple[str, bool, int]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT json_extract(payload, '$.status'), json_extract(payload, '$.dry_run'), COUNT(*) "
+                "FROM containment GROUP BY 1, 2 ORDER BY 1, 2"
+            ).fetchall()
+        # SQLite returns 1 for a JSON true, PostgreSQL returns the text.
+        return [(status, dry_run in (1, "true"), count) for status, dry_run, count in rows]
 
     def _write(self, record: ContainmentRecord, actor: str, detail: str, create: bool = False):
         with self.connect() as connection:
             if create:
-                connection.execute("INSERT INTO containment VALUES (?,?)", (record.id, record.model_dump_json()))
+                connection.execute("INSERT INTO containment(id,payload) VALUES (?,?)", (record.id, record.model_dump_json()))
             else:
                 connection.execute("UPDATE containment SET payload=? WHERE id=?", (record.model_dump_json(), record.id))
             connection.execute(
@@ -143,7 +153,7 @@ class ContainmentStore:
         return record
 
     def create(self, record: ContainmentRecord):
-        return self._write(record, "agent", "Plan created", create=True)
+        return self._write(record, record.proposed_by, "Plan created", create=True)
 
     def save(self, record: ContainmentRecord, actor: str = "system", detail: str = "State updated"):
         return self._write(record, actor, detail)
@@ -160,15 +170,23 @@ class ContainmentStore:
 
     def audit(self, record_id: str) -> list[dict]:
         with self.connect() as connection:
-            connection.row_factory = sqlite3.Row
-            return [dict(row) for row in connection.execute(
-                "SELECT * FROM containment_audit WHERE record_id=? ORDER BY seq", (record_id,)
-            )]
+            rows = connection.execute(
+                "SELECT seq,record_id,timestamp,actor,status,detail FROM containment_audit "
+                "WHERE record_id=? ORDER BY seq", (record_id,)
+            ).fetchall()
+        names = ("seq", "record_id", "timestamp", "actor", "status", "detail")
+        return [dict(zip(names, row)) for row in rows]
 
     @contextmanager
     def exclusive_service(self):
         # Separate SQLite lock database, held for the API lifespan. A second
         # process cannot operate on this store; OS releases the lock on death.
+        # PostgreSQL replicas are serialized per operation instead, by OperationLock.
+        if is_postgres(self.database):
+            yield
+            return
+        import sqlite3
+
         connection = sqlite3.connect(self.database + ".worker-lock", timeout=0)
         try:
             connection.execute("BEGIN EXCLUSIVE")
@@ -219,13 +237,18 @@ class KubernetesContainmentAdapter:
         namespace, deployment = target.split("/")
         if not self.context or namespace not in self.namespaces:
             raise ValueError("Explicit Kubernetes context and allowed namespace required")
-        return ["--context", self.context, "--namespace", namespace, "deployment", deployment]
+        # "in-cluster" uses the pod's service account, which has no kubeconfig context.
+        selected = [] if self.context == IN_CLUSTER else ["--context", self.context]
+        return [*selected, "--namespace", namespace, "deployment", deployment]
 
     def run(self, args: list[str]) -> dict:
         try:
-            result = subprocess.run([self.kubectl, "--request-timeout=15s", *args],
+            # With this flag kubectl ignores the pod's service account and tries localhost.
+            limit = [] if self.context == IN_CLUSTER else ["--request-timeout=15s"]
+            result = subprocess.run([self.kubectl, *limit, *args],
                                     capture_output=True, text=True, timeout=20, check=False)
             if result.returncode:
+                logger.warning("kubectl failed: %s", result.stderr.strip()[:500])
                 raise ProviderUnavailable("Kubernetes request failed; inspect cluster access and state")
             return json.loads(result.stdout)
         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
@@ -249,7 +272,7 @@ class KubernetesContainmentAdapter:
 
     def read(self, target: str) -> dict:
         prefix = self._args(target)
-        return self.snapshot(self.run([*prefix[:4], "get", *prefix[4:], "-o", "json"]))
+        return self.snapshot(self.run([*prefix[:-2], "get", *prefix[-2:], "-o", "json"]))
 
     def change(self, target: str, snapshot: dict, replicas: int, marker: str | None) -> dict:
         prefix = self._args(target)
@@ -266,7 +289,7 @@ class KubernetesContainmentAdapter:
             patch.append({"op": "add", "path": "/metadata/annotations", "value": {MARKER: marker}})
         else:
             patch.append({"op": "add", "path": MARKER_PATH, "value": marker})
-        return self.snapshot(self.run([*prefix[:4], "patch", *prefix[4:], "--type=json",
+        return self.snapshot(self.run([*prefix[:-2], "patch", *prefix[-2:], "--type=json",
                                        "-p", json.dumps(patch), "-o", "json"]))
 
 
@@ -275,10 +298,13 @@ ACTIVE = {ContainmentStatus.EXECUTING, ContainmentStatus.EXECUTED, ContainmentSt
 
 
 class ReversibleActions:
-    """Single service process serializes transitions; durable intent precedes I/O."""
+    """Transitions are serialized; durable intent precedes I/O."""
     def __init__(self, store: ContainmentStore):
         self.store = store
-        self.lock = RLock()
+        self.lock = OperationLock(store.database)
+
+    def live_enabled(self) -> bool:
+        return os.getenv("OPSPILOT_ENABLE_LIVE") == "true" and auth_store(self.store.database).required()
 
     def provider(self, record: ContainmentRecord) -> ScaleProvider:
         if record.action_type == ContainmentActionType.DEMO_SCALE:
@@ -295,10 +321,10 @@ class ReversibleActions:
             raise ValueError("Namespace quarantine disabled: NetworkPolicies cannot guarantee isolation")
         if record.action_type == ContainmentActionType.K8S_SCALE_ZERO and record.replicas != 0:
             raise ValueError("k8s_scale_zero only accepts replicas=0")
-        with self.lock:
+        with self.lock():
             if record.action_type != ContainmentActionType.DEMO_SCALE and not record.dry_run:
-                if os.getenv("OPSPILOT_ENABLE_LIVE") != "true" or not os.getenv("OPSPILOT_API_KEY"):
-                    raise ValueError("Live Kubernetes changes require explicit opt-in and an agent API key")
+                if not self.live_enabled():
+                    raise ValueError("Live Kubernetes changes require explicit opt-in and authentication")
             # A no-cluster dry-run makes no claims about real previous state.
             if record.dry_run and record.action_type != ContainmentActionType.DEMO_SCALE:
                 record.rollback_payload = {"mode": "preview_only", "before": None, "after": record.replicas,
@@ -328,7 +354,7 @@ class ReversibleActions:
         return record
 
     def approve(self, record_id: str, actor: str, plan_digest: str):
-        with self.lock:
+        with self.lock():
             record = self.get(record_id)
             if record.status != ContainmentStatus.PENDING_APPROVAL or not record.plan_digest:
                 raise Conflict("Only newly prepared pending actions may be approved")
@@ -341,9 +367,7 @@ class ReversibleActions:
                 record.status = ContainmentStatus.SIMULATED
                 record.execution_output = "DRY-RUN: no resource changed"
                 return self.store.save(record, actor, "Dry run acknowledged")
-            if record.action_type != ContainmentActionType.DEMO_SCALE and (
-                os.getenv("OPSPILOT_ENABLE_LIVE") != "true" or not os.getenv("OPSPILOT_API_KEY")
-            ):
+            if record.action_type != ContainmentActionType.DEMO_SCALE and not self.live_enabled():
                 raise Conflict("Live execution disabled")
             plan = record.rollback_payload
             for other in self.store.list():
@@ -369,7 +393,7 @@ class ReversibleActions:
                 record.status = ContainmentStatus.EXECUTED
                 record.applied_state = observed
                 record.execution_output = f"Desired replicas: {observed['replicas']}; ready replicas: {observed['ready_replicas']} (health not guaranteed)"
-            except (ProviderUnavailable, Conflict, ValueError, sqlite3.Error) as exc:
+            except (ProviderUnavailable, Conflict, ValueError, *errors()) as exc:
                 record.status = ContainmentStatus.ROLLBACK_PENDING
                 record.rollback_due_at = utcnow()
                 record.execution_output = f"Execution uncertain: {exc}"
@@ -382,7 +406,7 @@ class ReversibleActions:
                 and observed["replicas"] == plan["after"])
 
     def rollback(self, record_id: str, actor: str, *, now: datetime | None = None):
-        with self.lock:
+        with self.lock():
             record = self.get(record_id)
             if record.status not in ACTIVE:
                 raise Conflict("Action is not eligible for rollback")
@@ -423,14 +447,14 @@ class ReversibleActions:
             except (Conflict, ValueError) as exc:
                 record.status = ContainmentStatus.NEEDS_ATTENTION
                 record.execution_output = str(exc)
-            except (ProviderUnavailable, sqlite3.Error) as exc:
+            except (ProviderUnavailable, *errors()) as exc:
                 record.status = ContainmentStatus.ROLLBACK_PENDING if record.rollback_attempts < 10 else ContainmentStatus.NEEDS_ATTENTION
                 record.retry_at = (now or utcnow()) + timedelta(seconds=min(300, 2 ** record.rollback_attempts))
                 record.execution_output = f"Rollback not verified: {exc}"
             return self.store.save(record, actor, record.execution_output)
 
     def decide(self, record_id: str, actor: str, decision: str, minutes: int = 0):
-        with self.lock:
+        with self.lock():
             record = self.get(record_id)
             if decision == "reject":
                 if record.status != ContainmentStatus.PENDING_APPROVAL:
@@ -458,7 +482,7 @@ class ReversibleActions:
             return self.store.save(record, actor, f"Human decision: {decision}" + (f" by {minutes} minutes" if minutes else ""))
 
     def observe(self, record_id: str) -> dict:
-        with self.lock:
+        with self.lock():
             record = self.get(record_id)
             if record.rollback_payload.get("version") != 1:
                 raise ValueError("No observable provider for this legacy or preview-only action")
@@ -481,7 +505,7 @@ class ReversibleActions:
     def sweep(self, now: datetime | None = None) -> list[ContainmentRecord]:
         now = now or utcnow()
         results = []
-        with self.lock:
+        with self.lock():
             for record in self.store.list():
                 # A persisted in-flight state means previous I/O may have
                 # succeeded. Recover conservatively rather than reapply.

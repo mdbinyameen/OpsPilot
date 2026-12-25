@@ -1,0 +1,9 @@
+name: NamespaceRestrictionsPolicy
+description: Limits containment to these namespaces. Patterns such as team-* are allowed.
+restrictions:
+  namespace:
+    allowed:
+      - production
+      - staging
+    denied:
+      - default

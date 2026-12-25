@@ -1,0 +1,12 @@
+.git
+.venv
+**/node_modules
+**/__pycache__
+*.db
+*.db-*
+.env
+dist
+src/opspilot/dashboard
+opspilot-environment.html
+opspilot.organization.json
+opspilot.adapters.json

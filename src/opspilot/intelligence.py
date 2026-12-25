@@ -21,6 +21,10 @@ def build_investigation(incident: Incident) -> dict:
         "incident_id": incident.id,
         "title": incident.title,
         "status": incident.status.value,
+        "severity": incident.severity,
+        "owner": incident.owner,
+        "summary": incident.summary,
+        "action_items": [item.model_dump(mode="json") for item in incident.action_items],
         "event_count": len(events),
         "affected_services": sorted(set(incident.affected_services) | set(services)),
         "most_active_services": [{"service": k, "events": v} for k, v in services.most_common()],
@@ -65,8 +69,12 @@ def render_markdown(report: dict) -> str:
         "",
         f"- Incident: `{report['incident_id']}`",
         f"- Status: **{report['status']}**",
+        f"- Severity: {report['severity']}",
+        f"- Owner: {report['owner'] or 'Unassigned'}",
         f"- Events: **{report['event_count']}**",
         f"- Affected services: {', '.join(report['affected_services']) or 'Not specified'}",
+        "",
+        report["summary"],
         "",
         "## Deployment references",
     ]
@@ -86,6 +94,12 @@ def render_markdown(report: dict) -> str:
         + (f" Evidence: {', '.join(claim['evidence_ids'])}" if claim["evidence_ids"] else "")
         for claim in report["claims"]
     ] or ["- No hypotheses or claims recorded"]
+    lines += ["", "## Assigned actions"]
+    lines += [
+        f"- [{'x' if item['status'] == 'done' else ' '}] {item['description']} "
+        f"({item['owner'] or 'Unassigned'})"
+        for item in report["action_items"]
+    ] or ["- No actions recorded"]
     lines += ["", "## Investigation caveats"] + [f"- {x}" for x in report["limitations"]]
     lines += [
         "",

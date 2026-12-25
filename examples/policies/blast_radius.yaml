@@ -1,0 +1,5 @@
+name: BlastRadiusPolicy
+description: Limits how many pods one containment action can affect
+limits:
+  blast_radius:
+    max_resources: 100

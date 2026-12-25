@@ -13,9 +13,12 @@
 - [ ] Confirm actual CI and kind results before release
 
 ## Next — driven by test users
-- [ ] OIDC / SSO, individual operator identity and scoped RBAC
-- [ ] Policy profiles, environment-specific limits and emergency controls
-- [ ] Durable multi-instance workers, PostgreSQL and operational alerting
+- [x] OIDC / SSO, individual operator identity and roles (v0.3)
+- [x] Namespace, size and approver policies (v0.3)
+- [ ] Emergency stop for all live changes
+- [ ] Docker on a single server, for small teams without Kubernetes
+- [ ] Alerts that open incidents automatically
+- [x] Multi-instance workers, PostgreSQL and metrics (v0.3)
 - [ ] Tamper-evident audit export and retention
 - [ ] Kubernetes deployment/image rollback with rollout-specific safety tests
 - [ ] Additional typed adapters for cloud resources and deployment systems

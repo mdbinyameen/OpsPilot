@@ -292,3 +292,27 @@ def test_full_demo_action_api(monkeypatch, tmp_path):
     assert client.post(path+"/extend", json={"operator":"on-call","minutes":5}, headers=human).status_code == 200
     assert client.post(path+"/rollback", params={"operator":"on-call"}, headers=human).json()["status"] == "rolled_back"
     assert client.get(path+"/audit", headers=agent).json()[-1]["status"] == "rolled_back"
+
+
+def test_dashboard_updates_reach_reports_and_audit(tmp_path):
+    reset_api(tmp_path)
+    client = TestClient(api.app)
+    item = client.post("/incidents", json={"title": "Queue timeout"}).json()
+    path = "/incidents/" + item["id"]
+    changes = {
+        "status": "monitoring",
+        "summary": "Queue drained",
+        "owner": "platform",
+        "action_items": [{"description": "Review retries", "owner": "payments", "status": "done"}],
+    }
+    updated = client.patch(path, json=changes)
+    assert updated.is_success
+    assert updated.json()["action_items"] == client.get(path).json()["action_items"]
+    assert client.patch(path, json={"status": None}).status_code == 422
+    report = client.get(path + "/report").json()
+    assert report["action_items"][0]["status"] == "done"
+    assert report["owner"] == "platform"
+    markdown = client.get(path + "/report.md").text
+    assert "[x] Review retries (payments)" in markdown
+    assert "Queue drained" in markdown
+    assert client.get(path + "/audit").json()[-1]["action"] == "incident.update"

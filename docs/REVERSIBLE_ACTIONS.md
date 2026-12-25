@@ -4,8 +4,8 @@
 
 - A proposal captures the target identity, resource version, previous desired replica count, intended value, ownership marker and exact inverse fields. The digest covers the immutable proposal and plan; approval requires that exact digest.
 - Plans expire after 30 minutes. A stale target revision requires a new proposal. Preview-only Kubernetes actions never connect to a cluster and cannot become live by approval.
-- A separate human credential authorizes approval, reject, keep, extend, rollback and manual sweep. The operator name is self-reported, not a verified identity. MCP agents receive only the agent key.
-- Live execution is blocked unless explicitly configured, the API has separate credentials, and the expiry worker is healthy.
+- A separate human credential authorizes approval, reject, keep, extend, rollback and manual sweep. With the shared approver key the operator name is self-reported and recorded as `(shared key)`. A named approver token or single sign-on records a verified identity, and nobody can approve their own proposal. MCP agents receive only the agent key.
+- Live execution is blocked unless explicitly configured, the API requires authentication, and the expiry worker is healthy.
 - The execution journal and deadline are committed before I/O. On restart, uncertain execution is **not repeated**; the worker attempts safe compensation. Rollback writes also have persistent intent.
 - At expiry the worker processes the action; retryable provider failures use bounded exponential backoff (up to ten attempts, capped at five minutes between automatic retries). Drift, ambiguous state or exhausted retries becomes `needs_attention`. Inspect and resolve with your operator runbook. Never assume that expiry means rollback succeeded.
 - Verify UID and marker ownership and replica count before restoring; generation or simulation revision detect spec drift. Compare-and-set protects writes from intervening changes. External controllers such as HPA and GitOps may still override changes; **do not test on controlled workloads without coordinating those controllers**.
@@ -26,7 +26,7 @@ opspilot contain-audit ACTION_ID
 
 ## Disposable Kubernetes cluster
 
-Install and configure kubectl locally; use a dedicated disposable cluster and namespace. Never use a production context for your first test. Set a kubectl context name explicitly and a comma-separated namespace allowlist:
+Install and configure kubectl locally; use a dedicated disposable cluster and namespace. Never use a production context for your first test. Set a kubectl context name explicitly (or `in-cluster` to use the pod's service account, as the Helm chart does) and a comma-separated namespace allowlist:
 
 ```bash
 export OPSPILOT_ENABLE_LIVE=true
@@ -73,15 +73,15 @@ Use the same CLI example as above with `opspilot-sandbox/web`, `--action-type k8
 | POST | /containment/{id}/extend | Human; body operator + minutes |
 | POST | /containment/sweep-expired | Human; optional manual recovery sweep |
 
-Use `X-API-Key` for agent requests when configured; human operations also require `X-Approver-Key`. The internal worker uses neither HTTP nor a stored human credential. Every evidence fingerprint must identify recorded evidence belonging to the incident. Evidence links establish provenance, not truth or permission.
+Use `X-API-Key` for agent requests when configured; human operations also require `X-Approver-Key`, unless the token or session has the approver role. The internal worker uses neither HTTP nor a stored human credential. Every evidence fingerprint must identify recorded evidence belonging to the incident. Evidence links establish provenance, not truth or permission.
 
 ## State, recovery and deployment
 
-Database and worker-lock files must be on a durable local volume. Start exactly one ASGI process with lifespan enabled. Back up data before upgrading or changing configuration. On startup the worker acquires a database lock so a second API instance fails instead of competing for recovery. Avoid deleting the database while changes are active. The worker stops when the API stops; it processes overdue actions after restart. Monitor worker health and `needs_attention` records. Keep is permanent for that lease; a later restoration requires a fresh, separately approved plan.
+Database and worker-lock files must be on a durable local volume. With SQLite, start exactly one ASGI process with lifespan enabled. With PostgreSQL several may run. Back up data before upgrading or changing configuration. On startup the worker acquires a database lock so a second API instance fails instead of competing for recovery. Avoid deleting the database while changes are active. The worker stops when the API stops; it processes overdue actions after restart. Monitor worker health and `needs_attention` records. Keep is permanent for that lease; a later restoration requires a fresh, separately approved plan.
 
 Legacy proposals without a digest cannot be approved; re-propose them. Legacy executed records are surfaced for manual attention rather than replaying unsafe old commands. Review and resolve old live actions before upgrading. The previous namespace quarantine was intentionally disabled because additive NetworkPolicies cannot guarantee isolation.
 
-The audit table is transactionally written with state transitions but is **not tamper-resistant**. A privileged database owner can change it. This alpha does not have verified per-user identity, distributed workers, enterprise policy integration, immutable audit exports, cloud/Terraform mutation providers or general-purpose rollback.
+The audit table is transactionally written with state transitions but is **not tamper-resistant**. A privileged database owner can change it. It does not have immutable audit exports, cloud/Terraform mutation providers or general-purpose rollback.
 
 ## Provider extension
 

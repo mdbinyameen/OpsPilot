@@ -1,0 +1,9 @@
+name: ProductionApprovalPolicy
+description: Requires a named approver for production, not the shared approver key
+requirements:
+  production_approval:
+    enabled: true
+    namespaces:
+      - production
+      - prod
+      - prod-*
