@@ -188,7 +188,7 @@ def test_kubernetes_patch_uses_uid_revision_and_replica_tests(monkeypatch):
         return response
     monkeypatch.setattr(adapter, "run", run)
     snapshot = adapter.read("demo/web")
-    assert calls[0] == ["--context","test","--namespace","demo","get","deployment","web","-o","json"]
+    assert calls[0] == ["--context","test","--namespace","demo","get","deployment","web","-o","json","--show-managed-fields"]
     adapter.change("demo/web", snapshot, 0, "action")
     patch = json.loads(calls[1][calls[1].index("-p")+1])
     assert patch[:3] == [
@@ -228,3 +228,42 @@ def test_actual_api_worker_expires_persisted_action(service, monkeypatch):
             Event().wait(0.1)
         assert service.get(r.id).status == ContainmentStatus.ROLLED_BACK
         assert client.get("/health").json()["expiry_worker_healthy"]
+
+
+@pytest.mark.parametrize("keeps_marker", [True, False])
+def test_count_restored_by_another_controller_completes_the_rollback(service, keeps_marker):
+    record = approve(service, proposal(service))
+    provider = DemoScaleProvider(service.store)
+    provider.change("demo/web", provider.read("demo/web"), 3, record.id if keeps_marker else None)
+    assert service.rollback(record.id, "human").status == ContainmentStatus.ROLLED_BACK
+    state = provider.read("demo/web")
+    assert state["replicas"] == 3 and state["marker"] is None
+
+
+@pytest.mark.parametrize("replicas,minimum,labels,target,refused", [
+    (1, 2, {}, "web", True),
+    (0, 2, {}, "web", False),
+    (0, 0, {}, "web", True),
+    (0, 1, {"scaledobject.keda.sh/name": "web"}, "web", True),
+    (1, 2, {}, "other", False),
+])
+def test_autoscaler_conflicts(monkeypatch, replicas, minimum, labels, target, refused):
+    adapter = KubernetesContainmentAdapter(context="test", namespaces={"shop"})
+    autoscaler = {"metadata": {"name": "hpa", "labels": labels}, "spec": {
+        "minReplicas": minimum, "scaleTargetRef": {"kind": "Deployment", "name": target}}}
+    monkeypatch.setattr(adapter, "run", lambda args: {"items": [autoscaler]})
+    if refused:
+        with pytest.raises(Conflict):
+            adapter.check_autoscaler("shop/web", replicas)
+    else:
+        adapter.check_autoscaler("shop/web", replicas)
+
+
+@pytest.mark.parametrize("meta,expected", [
+    ({"annotations": {"argocd.argoproj.io/tracking-id": "x"}}, "Argo CD"),
+    ({"managedFields": [{"manager": "argocd-controller"}]}, "Argo CD"),
+    ({"labels": {"kustomize.toolkit.fluxcd.io/name": "x"}}, "Flux"),
+    ({"labels": {"app.kubernetes.io/instance": "helm"}}, None),
+])
+def test_gitops_detection(meta, expected):
+    assert KubernetesContainmentAdapter.managed_by(meta) == expected

@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { date, Me, message, request } from "./api";
 import { Badge, Empty, Feedback } from "./common";
 
-type Snapshot = { replicas: number; ready_replicas: number };
+type Snapshot = {
+  replicas: number;
+  ready_replicas: number;
+  managed_by?: string | null;
+};
 type Action = {
   id: string;
   incident_id: string;
@@ -260,6 +264,12 @@ function ActionRow({
         Replicas {before} → {action.replicas}. Rollback restores {before}.
       </p>
       <p>{action.justification}</p>
+      {plan.before?.managed_by && (
+        <p>
+          <b>Managed by {plan.before.managed_by}.</b> It may undo this change
+          early if Git sets replicas.
+        </p>
+      )}
       <small>
         {plan.context && `Cluster ${plan.context} · `}
         Proposed by {action.proposed_by} on {date(action.created_at)}
@@ -283,7 +293,7 @@ function ActionRow({
                 decide(
                   action,
                   "approve",
-                  `Approve this exact plan?\n\n${summary}\nMode: ${action.dry_run ? "dry run" : plan.mode}\nCluster: ${plan.context || "none"}\nRolls back after ${action.ttl_minutes} minutes`,
+                  `Approve this exact plan?\n\n${summary}\nMode: ${action.dry_run ? "dry run" : plan.mode}\nCluster: ${plan.context || "none"}\nRolls back after ${action.ttl_minutes} minutes${plan.warning ? `\nWarning: ${plan.warning}` : ""}`,
                 )
               }
             >

@@ -35,7 +35,7 @@ the first token turns authentication on. Revoking the last one turns it off agai
 | `OPSPILOT_OIDC_ROLE_CLAIM` | Claim that lists groups. Default `groups`. |
 | `OPSPILOT_OIDC_SCOPES` | Default `openid email profile` |
 
-A session lasts four hours. Removing someone from a group takes effect at their next sign-in.
+Sign-on is tested with Keycloak 26. A session lasts four hours. Removing someone from a group takes effect at their next sign-in.
 
 Nobody can approve a proposal made under their own name. The older `OPSPILOT_APPROVER_KEY` still
 works, but it is shared and the name typed with it is not verified. Records show
